@@ -14,6 +14,7 @@ from __future__ import annotations
 import heapq
 import math
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -25,6 +26,17 @@ from typing import Callable, Dict, List, Optional
 from bench import REPO
 from bench.config import BenchConfig
 from bench.utils import LOG, append_jsonl, fmt_hours, print_table, read_json, write_json
+
+class Terminated(BaseException):
+    """SIGTERM in an array task: SLURM's time limit, scancel or preemption. A BaseException, so the
+    runners' per-job `except Exception` lets it through to run_bin, which marks the bin's running jobs
+    failed (instead of leaving them "running") before the task ends."""
+
+
+def _on_sigterm(signum, frame):
+    raise Terminated("killed by SLURM (SIGTERM): time limit, scancel or preemption -- `sacct -j <job>_<task>` "
+                     "shows which; a time limit: rerun with --hours")
+
 
 # ── LPT packing ──────────────────────────────────────────────────────────────
 
@@ -200,7 +212,12 @@ def run_bin(cfg: BenchConfig, plan: dict, index: int, device: Optional[str] = No
         res = runner(cfg, todo, device)
         if isinstance(res, int):
             failed = res
-    except Exception as e:  # runner-level failure (e.g. model load): every remaining job fails
+    except Terminated as e:
+        for j in todo:
+            if (get_status(cfg, j) or {}).get("state") == "running" and not is_done(cfg, j):
+                set_status(cfg, j, "failed", error=f"Terminated: {e}", plan=plan["plan_id"])
+        raise
+    except (Exception, SystemExit) as e:  # runner-level failure (e.g. model load): every remaining job fails
         tb = traceback.format_exc()
         LOG.error("bin %d failed: %s", index, e)
         for j in todo:
@@ -231,7 +248,7 @@ def write_sbatch(cfg: BenchConfig, plan: dict, bins: Optional[List[int]] = None)
     res = plan["resources"]
     indices = bins if bins is not None else list(range(len(plan["bins"])))
     longest = max(bin_hours(plan, plan["bins"][i]) for i in indices)
-    hours = min(cfg.slurm.max_hours, max(0.25, 1.5 * longest + 0.25))
+    hours = plan.get("hours") or min(cfg.slurm.max_hours, max(0.25, 1.5 * longest + 0.25))
     tmpl = (REPO / "scripts" / "slurm" / "array.sbatch.tmpl").read_text()
     s = cfg.slurm
     opt = []
@@ -285,8 +302,10 @@ def execute(cfg: BenchConfig, plan: dict, dry_run: bool, local: bool, device: Op
     return 0
 
 
-def retry(cfg: BenchConfig, plan_id: str, dry_run: bool, local: bool) -> int:
+def retry(cfg: BenchConfig, plan_id: str, dry_run: bool, local: bool, hours: Optional[float] = None) -> int:
     plan = load_plan(plan_id, cfg)
+    if hours:
+        plan["hours"] = hours
     pcfg = BenchConfig.model_validate(plan["config"])
     todo = [i for i, b in enumerate(plan["bins"]) if not all(is_done(pcfg, j) for j in b)]
     print(f"plan {plan['plan_id']}: {len(todo)}/{len(plan['bins'])} bins have missing or failed jobs")
@@ -306,7 +325,12 @@ def main_run_bin(plan_path: str, index: int) -> int:
     t0 = time.time()
     LOG.info("plan %s bin %d: %d jobs, est %s", plan["plan_id"], index, len(plan["bins"][index]),
              fmt_hours(bin_hours(plan, plan["bins"][index])))
-    failed = run_bin(cfg, plan, index)
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        failed = run_bin(cfg, plan, index)
+    except Terminated as e:
+        LOG.error("bin %d: %s (after %s)", index, e, fmt_hours((time.time() - t0) / 3600))
+        return 143
     LOG.info("bin %d finished in %s: %d failed", index, fmt_hours((time.time() - t0) / 3600), failed)
     return 1 if failed else 0
 

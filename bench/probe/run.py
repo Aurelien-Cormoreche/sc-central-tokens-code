@@ -66,6 +66,43 @@ def _cells(cfg: BenchConfig, names: List[str]) -> Dict[str, int]:
     return {s: int(sm.loc[s, "n_classify"]) for s in names}
 
 
+def fold_sizes(folds: List[Fold], counts: Dict[str, int]) -> List[tuple]:
+    """(train, val, test) labelled cells per fold."""
+    return [tuple(sum(counts.get(s, 0) for s in side) for side in (f.train, f.val, f.test)) for f in folds]
+
+
+def streamed_gb(cfg: BenchConfig, stage: str, probe: Optional[str], sizes: List[tuple], dim: int, epochs: int,
+                n_seeds: Optional[int] = None) -> float:
+    """GB of float16 embedding rows the trainer gathers in host RAM and copies to the GPU when every trial
+    runs `epochs` epochs -- what a classification job's time is proportional to.
+
+    Linear probes (trainer.train_linear_jointly): every epoch, each stream (fold x Stage-3 fraction) is
+    padded to the largest stream's batches, and each fold has a val pass; at the end two val passes and
+    one test pass. MLP probes (Stage 3): every trial of every fold x fraction on its own."""
+    if not sizes:
+        return 0.0
+    fracs = [min(1.0, f) for f in cfg.stage3.fractions] if stage == "3" else [1.0]
+    if n_seeds is None:
+        n_seeds = len(cfg.stage3.seeds) if stage == "3" else 1
+    val, test = sum(s[1] for s in sizes), sum(s[2] for s in sizes)
+    if probe == "mlp":
+        g = cfg.stage3.mlp.grid
+        trials = len(g.lr) * len(g.weight_decay) * len(g.loss_weights)
+        rows = trials * sum(epochs * (f * tr + va) + 2 * va + te for tr, va, te in sizes for f in fracs)
+    else:
+        widest = max(fracs) * max(s[0] for s in sizes)
+        rows = epochs * (len(fracs) * len(sizes) * widest + len(fracs) * val) + len(fracs) * (2 * val + test)
+    return n_seeds * rows * dim * 2 / 1e9
+
+
+def _rates(cfg: BenchConfig) -> tuple:
+    """(load, stream) GB/s: measured ones from calibration.json (`bench calibrate --from-status`), else
+    the config priors."""
+    cal = planner.calibration(cfg).get("_classify", {})
+    c = cfg.classify
+    return float(cal.get("load_gb_per_s", c.load_gb_per_s)), float(cal.get("stream_gb_per_s", c.stream_gb_per_s))
+
+
 def _make_job(cfg: BenchConfig, stage: str, scheme: str, model: str, readout: str, variant: str,
               slides: List[Slide], probe: Optional[str] = None) -> dict:
     folds = _folds(cfg, stage, scheme, slides)
@@ -74,26 +111,24 @@ def _make_job(cfg: BenchConfig, stage: str, scheme: str, model: str, readout: st
     n = sum(counts.values())
     d_std, d_tok = planner.DIMS.get(model, (1024, 1024))
     dim = d_std if readout == "cls" else d_tok
-    train_cells = sum(sum(counts[s] for s in f.train) for f in folds)
-    c = cfg.classify
-    if stage == "3":
-        fr = sum(min(1.0, f) for f in cfg.stage3.fractions) * len(cfg.stage3.seeds)
-        if probe == "mlp":
-            g = cfg.stage3.mlp.grid
-            trials = len(g.lr) * len(g.weight_decay) * len(g.loss_weights)
-            train_s = trials * fr * train_cells * c.epochs * 0.5 / cfg.stage3.mlp.gpu_cells_per_s
-        else:
-            train_s = fr * train_cells * c.epochs * 0.6 / c.gpu_cells_per_s
-    else:
-        train_s = train_cells * c.epochs * 0.6 / c.gpu_cells_per_s
-    load_s = n * dim * 2 / 0.8e9
+    sizes = fold_sizes(folds, counts)
+    load_bps, stream_bps = _rates(cfg)
+    emb_gb = n * dim * 2 / 1e9
+    gb = streamed_gb(cfg, stage, probe, sizes, dim, cfg.classify.epochs)
+    # worst case (no trial stops early): the estimate sets the SLURM time limit
+    train_s = gb / stream_bps
+    if probe == "mlp":
+        train_s += gb * 1e9 / (dim * 2) / cfg.stage3.mlp.gpu_cells_per_s
+    load_s = emb_gb / load_bps
+    # resident: the embeddings, fold index tensors (~40 B per fold row), chunk buffers, CUDA host memory
+    mem_gb = emb_gb * 1.2 + sum(map(sum, sizes)) * 40 / 1e9 + 32
     var = "native" if stage == "3" else variant
     key = f"classify/{stage}/{scheme}/{model}/{readout}/{var}" + (f"/{probe}" if probe else "")
     return {
         "kind": "classify", "key": key, "group": key, "stage": stage, "scheme": scheme, "model": model,
         "readout": readout, "variant": var, "probe": probe, "n_cells": n, "n_folds": len(folds),
         "slides": [[s.slide, s.cohort, s.donor, s.val] for s in slides if s.slide in set(used)],
-        "est_s": load_s + train_s + 120, "mem_gb": int(math.ceil(n * dim * 2 * 1.3 / 1e9 + 16)),
+        "est_s": load_s + train_s + 300, "mem_gb": int(math.ceil(mem_gb)),
         "out": str(results_dir(cfg, stage, scheme, model, readout, var)),
     }
 
@@ -198,13 +233,20 @@ def _pick(fold_results: List[dict], configs) -> tuple:
     return best, trials
 
 
-def _write_unit(cfg, job, unit, records: List[dict], h: str, seconds: float) -> None:
+def _write_unit(cfg, job, unit, records: List[dict], h: str, seconds: float, timing: Optional[dict] = None) -> None:
     from bench.provenance import collect
     d = sub_dir(Path(job["out"]), *unit)
     for k, rec in enumerate(records):
         write_json(d / f"fold_{k}.json", rec)
     write_json(d / "_DONE.json", {"inputs_hash": h, "n_folds": len(records), "seconds": round(seconds, 1),
-                                  "provenance": collect(cfg)})
+                                  **({"timing": timing} if timing else {}), "provenance": collect(cfg)})
+
+
+def _progress(key: str, t0: float):
+    def report(epoch: int, total: int, live: int, n_trials: int) -> None:
+        LOG.info("%s: epoch %d/%d done, %d/%d trials still training, %.1f min/epoch", key, epoch, total, live,
+                 n_trials, (time.time() - t0) / 60 / epoch)
+    return report
 
 
 def run_probe_job(cfg: BenchConfig, job: dict, device: str) -> None:
@@ -221,8 +263,10 @@ def run_probe_job(cfg: BenchConfig, job: dict, device: str) -> None:
     slides = _scheme_slides(cfg, job["stage"], all_slides)
     folds = _folds(cfg, job["stage"], job["scheme"], slides)
     used = {s for f in folds for s in f.train + f.val + f.test}
+    t_load = time.time()
     data = load(cfg, job["stage"] if job["stage"] != "3" else "1", job["model"], job["variant"], job["readout"],
                 [s for s in slides if s.slide in used], class_names(cfg))
+    load_s = time.time() - t_load
     preps = [prepare(f, data) for f in folds]
     preps = [p for p in preps if len(p.train) and len(p.val) and len(p.test) and len(p.classes) > 1]
     if len(preps) < len(folds):
@@ -257,12 +301,25 @@ def run_probe_job(cfg: BenchConfig, job: dict, device: str) -> None:
                     configs = trial_configs(cfg, dim, p.classes, cfg.classify.grid, s)
                 entries.append((u, i, rows, configs))
         results: Dict[tuple, tuple] = {}
+        timing = None
         lin = [e for e in entries if e[0][2] != "mlp"]
         if lin:
             fds = [fold_data(cfg, preps[i], data, cf, metric, rows, z_of(i, rows)) for (_, i, rows, cf) in lin]
-            out, _ = train_linear_jointly(data.emb, fds, device)
+            t_train = time.time()
+            out, _ = train_linear_jointly(data.emb, fds, device, progress=_progress(job["key"], t_train))
+            train_s = time.time() - t_train
             for e, fr in zip(lin, out):
                 results[(e[0], e[1])] = (*_pick(fr, e[3]), len(e[2]))
+            # measured throughput, for `bench calibrate --from-status` (each entry is one trainer stream)
+            epochs_run = max(r["epochs_trained"] for fr in out for r in fr)
+            sizes = [(len(rows), len(preps[i].val), len(preps[i].test)) for (_, i, rows, _) in lin]
+            timing = {"dim": dim, "load_s": round(load_s, 1), "load_gb": round(data.emb.numel() * 2 / 1e9, 2),
+                      "train_s": round(train_s, 1), "epochs_run": epochs_run,
+                      "streamed_gb": round(streamed_gb(cfg, "1", None, sizes, dim, epochs_run, n_seeds=1), 1)}
+            LOG.info("%s: trained in %s (%d epochs, %.0f GB streamed, %.1f GB/s); embeddings read in %s (%.2f GB/s)",
+                     job["key"], fmt_hours(train_s / 3600), epochs_run, timing["streamed_gb"],
+                     timing["streamed_gb"] / max(train_s, 1e-6), fmt_hours(load_s / 3600),
+                     timing["load_gb"] / max(load_s, 1e-6))
         for (u, i, rows, cf) in [e for e in entries if e[0][2] == "mlp"]:
             from bench.probe.mlp import train_mlp
             z = z_of(i, rows)
@@ -272,7 +329,7 @@ def run_probe_job(cfg: BenchConfig, job: dict, device: str) -> None:
         for u in units:
             recs = [_fold_record(cfg, job, preps[i], data, *results[(u, i)][:2], u, results[(u, i)][2])
                     for i in range(len(preps))]
-            _write_unit(cfg, job, u, recs, h, time.time() - t1)
+            _write_unit(cfg, job, u, recs, h, time.time() - t1, timing)
     LOG.info("%s done in %s", job["key"], fmt_hours((time.time() - t0) / 3600))
 
 
@@ -287,7 +344,7 @@ def run_probe_bin(cfg: BenchConfig, jobs: List[dict], device: str) -> int:
         try:
             run_probe_job(cfg, j, device)
             set_status(cfg, j, "done", seconds=round(time.time() - t0, 1))
-        except Exception as e:
+        except (Exception, SystemExit) as e:
             failed += 1
             LOG.error("%s FAILED: %s", j["key"], e)
             set_status(cfg, j, "failed", error=f"{type(e).__name__}: {e}", traceback=traceback.format_exc()[-4000:])

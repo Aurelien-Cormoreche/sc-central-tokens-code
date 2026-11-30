@@ -1,12 +1,14 @@
 """`bench status`: every job the current config implies, and whether it is done.
 
 States: done (output valid for the current manifest/config), running / failed (last status file),
-missing (never run, or output stale/invalid). `--deletable` lists, per model, whether its Stage-1
+missing (never run, or output stale/invalid). A "running" job whose SLURM task is no longer in squeue
+was killed without recording it (memory limit, node failure): it counts as failed. `--deletable` lists, per model, whether its Stage-1
 embeddings are no longer needed: all its Stage-1 classification and gene-expression jobs are done
 and it is not the Gate-1 model (whose Stage-1 files Stage 2a and Stage 3 reuse).
 """
 from __future__ import annotations
 
+import getpass
 import subprocess
 from collections import Counter
 from typing import List, Optional
@@ -49,15 +51,45 @@ def planned_jobs(cfg: BenchConfig, models: Optional[List[str]] = None, stages: O
     return jobs
 
 
-def job_states(cfg: BenchConfig, jobs: List[dict]) -> List[dict]:
+def slurm_alive() -> Optional[set]:
+    """This user's queued/running SLURM tasks as {"<job>", "<job>_<task>"}; None without SLURM."""
+    try:
+        r = subprocess.run(["squeue", "-h", "-r", "-u", getpass.getuser(), "-o", "%i"], capture_output=True, text=True,
+                           timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    return {x.strip() for x in r.stdout.split()}
+
+
+def _lost(st: dict, alive: Optional[set]) -> bool:
+    job = st.get("slurm_job")
+    if alive is None or not job:
+        return False   # no SLURM here, or a --local run
+    task = st.get("task")
+    return (f"{job}_{task}" if task not in (None, "") else str(job)) not in alive
+
+
+def job_states(cfg: BenchConfig, jobs: List[dict], alive: Optional[set] = None) -> List[dict]:
     from bench.jobs import get_status, is_done
     out = []
+    checked = alive is not None
     for j in jobs:
         st = get_status(cfg, j) or {}
         if is_done(cfg, j):
             state = "done"
         elif st.get("state") in ("failed", "running"):
             state = st["state"]
+            if state == "running":
+                if not checked:
+                    alive, checked = slurm_alive(), True
+                if _lost(st, alive):
+                    task = f"{st['slurm_job']}_{st['task']}" if st.get("task") not in (None, "") else st["slurm_job"]
+                    state = "failed"
+                    st = {**st, "error": f"SLURM task {task} ended without recording a result (memory limit, "
+                                        f"time limit or node failure): sacct -j {task} --format=JobID%22,State,"
+                                        f"Elapsed,Timelimit,ReqMem,MaxRSS"}
         else:
             state = "missing"
         out.append({"kind": j["kind"], "key": j["key"], "state": state, "model": j.get("model"),

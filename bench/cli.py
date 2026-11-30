@@ -26,6 +26,8 @@ def _common(p: argparse.ArgumentParser, jobs: bool = False) -> None:
     if jobs:
         p.add_argument("--local", action="store_true", help="run the bins in this process instead of submitting to SLURM")
         p.add_argument("--device", help="torch device for --local (default: cuda if available)")
+        p.add_argument("--hours", type=float, help="SLURM time limit per array task, in hours (default: 1.5 x the "
+                       "longest bin's estimate + 15 min, at most slurm.max_hours)")
 
 
 def _cfg(args) -> BenchConfig:
@@ -57,6 +59,8 @@ def _run_jobs(cfg: BenchConfig, args, name: str, jobs: List[dict], resources: di
         print("no jobs")
         return 0
     plan = new_plan(cfg, name, jobs, resources, max_s=max_s, overhead_s=overhead_s)
+    if getattr(args, "hours", None):
+        plan["hours"] = args.hours
     return execute(cfg, plan, args.dry_run, getattr(args, "local", False), getattr(args, "device", None))
 
 
@@ -238,7 +242,7 @@ def cmd_status(cfg: BenchConfig, args) -> int:
 
 def cmd_retry(cfg: BenchConfig, args) -> int:
     from bench.jobs import retry
-    return retry(cfg, args.plan, args.dry_run, args.local)
+    return retry(cfg, args.plan, args.dry_run, args.local, getattr(args, "hours", None))
 
 
 def cmd_calibrate(cfg: BenchConfig, args) -> int:

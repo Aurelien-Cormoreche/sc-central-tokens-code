@@ -176,7 +176,7 @@ def run_genexp_bin(cfg: BenchConfig, jobs: List[dict], device: str) -> int:
             run_genexp_job(cfg, j, device)
             set_status(cfg, j, "done", seconds=round(time.time() - t0, 1))
             LOG.info("%s done in %s", j["key"], fmt_hours((time.time() - t0) / 3600))
-        except Exception as e:
+        except (Exception, SystemExit) as e:
             failed += 1
             LOG.error("%s FAILED: %s", j["key"], e)
             set_status(cfg, j, "failed", error=f"{type(e).__name__}: {e}", traceback=traceback.format_exc()[-4000:])

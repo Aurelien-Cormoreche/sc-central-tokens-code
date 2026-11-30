@@ -737,6 +737,7 @@ def train_linear_jointly(
     folds: list[FoldData],
     device: str,
     return_model: bool = False,
+    progress: Optional[Callable[[int, int, int, int], None]] = None,
 ) -> tuple[list[list[dict]], int]:
     """Train every trial of every fold, all at once, as train_and_evaluate would one by one.
 
@@ -759,6 +760,8 @@ def train_linear_jointly(
     (the first on ties -- the one experiment.py selects) and are None for the others.
     n_cell_epochs counts the train rows (per stream) and val rows (per fold) processed over all
     epochs, the unit of slurm.time_estimate.joint_seconds_per_cell_epoch.
+    progress, if given, is called after every epoch as progress(epoch, num_epochs, trials still
+    training, all trials).
     """
     configs = [c for fold in folds for c in fold.configs]
     unsupported = [c for c in configs if not supports_joint_training(c)]
@@ -979,6 +982,8 @@ def train_linear_jointly(
                         state.best_params = params[u, t].detach().clone()
                 elif early_stopping and epoch - state.best_epoch >= config.early_stopping_patience:
                     state.stopped = True
+        if progress is not None:
+            progress(epoch, num_epochs, sum(not st.stopped for st in states.values()), len(states))
 
     # ── final evaluation of each trial's selected weights ──
     def final_params(u: int, t: int) -> torch.Tensor:

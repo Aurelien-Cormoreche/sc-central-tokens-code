@@ -197,7 +197,12 @@ class ClassifyCfg(_Strict):
     batch_size: int = 1024
     zscore: bool = True
     grid: Grid = Field(default_factory=Grid)
-    gpu_cells_per_s: float = 2.0e6     # linear-probe throughput prior (cell-epochs/s, all trials in lockstep)
+    # Planning priors (time limits; `bench calibrate --from-status` measures both from finished jobs). Every
+    # epoch the trainer gathers the train rows from host RAM and copies them to the GPU, so time scales with
+    # bytes (rows x dim x 2), not with cells: bench/probe/run.py::streamed_gb.
+    load_gb_per_s: float = 0.15        # reading the embedding h5 files (0.15-0.37 GB/s seen on /cluster/work)
+    stream_gb_per_s: float = 4.0       # joint training: host gather + copy to the GPU
+    gpu_cells_per_s: float = 2.0e6     # unused (older plans carry it)
 
 
 class GenexpSet(_Strict):
@@ -351,7 +356,8 @@ class BenchConfig(_Strict):
 
 
 # planning priors / resources: changing them must not invalidate finished results
-PLANNING_KEYS = {"gpu_cells_per_s", "gpu_hours_per_fold", "mem_gb", "cells_per_s", "batch_size_hint"}
+PLANNING_KEYS = {"gpu_cells_per_s", "gpu_hours_per_fold", "mem_gb", "cells_per_s", "batch_size_hint",
+                 "load_gb_per_s", "stream_gb_per_s"}
 
 
 def without_planning(d: Any) -> Any:

@@ -20,7 +20,7 @@ from bench.extract.store import is_valid
 from bench.registry import UNKNOWN, Slide
 from bench.utils import LOG, Timer
 
-_BLOCK = 65536
+_BLOCK_BYTES = 256 * 2**20     # per read block and thread
 
 
 @dataclass
@@ -88,11 +88,12 @@ def load(cfg: BenchConfig, stage: str, model: str, variant: str, readout: str, s
         pos = offsets[i]
         with h5py.File(paths[i], "r") as f:
             d = f[key]
-            for a in range(0, d.shape[0], _BLOCK):
-                k = keep[a:a + _BLOCK]
+            step = max(1024, _BLOCK_BYTES // (d.shape[1] * d.dtype.itemsize))
+            for a in range(0, d.shape[0], step):
+                k = keep[a:a + step]
                 if not k.any():
                     continue
-                block = d[a:a + _BLOCK][k]
+                block = d[a:a + step][k]
                 out_np[pos:pos + len(block)] = block
                 pos += len(block)
         assert pos == offsets[i + 1]
@@ -104,9 +105,11 @@ def load(cfg: BenchConfig, stage: str, model: str, variant: str, readout: str, s
     return Loaded(emb, slide_idx, mrow, label, slides, classes)
 
 
-def z_stats(emb: torch.Tensor, rows: np.ndarray, chunk: int = 262144):
-    """Per-feature mean and std (+1e-8) of emb[rows], accumulated in float64 chunk by chunk."""
+def z_stats(emb: torch.Tensor, rows: np.ndarray, chunk_bytes: int = 2**30):
+    """Per-feature mean and std (+1e-8) of emb[rows], accumulated in float64 chunk by chunk
+    (chunk_bytes of float64 per chunk, so the transient memory doesn't grow with the dimension)."""
     d = emb.shape[1]
+    chunk = max(1024, chunk_bytes // (8 * d))
     s1 = np.zeros(d, dtype=np.float64)
     s2 = np.zeros(d, dtype=np.float64)
     rows = np.sort(np.asarray(rows))

@@ -70,6 +70,28 @@ def gpu_throughput(cfg: BenchConfig, model: str, n_px: int, device: str, seconds
     return cps
 
 
+def _timing_from_folds(cfg: BenchConfig, done_path: Path, done: dict) -> dict:
+    """Training throughput of a Stage-1/2 linear classify job finished before _DONE.json recorded its
+    timing: its fold sizes and epochs from the fold records, its time from _DONE.json (which also covers
+    z-scoring and writing, and the best trial's epochs undercount the epochs run: a conservative rate)."""
+    from bench.extract.planner import DIMS
+    from bench.probe.run import streamed_gb
+    try:
+        if done_path.relative_to(cfg.root / "results").parts[0] not in ("1", "2a", "2b"):
+            return {}
+    except ValueError:
+        return {}
+    recs = [read_json(f) or {} for f in sorted(done_path.parent.glob("fold_*.json"))]
+    recs = [r for r in recs if r.get("n") and r.get("epochs_trained")]
+    if not recs or not done.get("seconds") or recs[0].get("model") not in DIMS:
+        return {}
+    d_std, d_tok = DIMS[recs[0]["model"]]
+    dim = d_std if recs[0].get("readout") == "cls" else d_tok
+    sizes = [(r["n"]["train"], r["n"]["val"], r["n"]["test"]) for r in recs]
+    epochs = max(int(r["epochs_trained"]) for r in recs)
+    return {"train_s": float(done["seconds"]), "streamed_gb": streamed_gb(cfg, "1", None, sizes, dim, epochs, n_seeds=1)}
+
+
 def calibrate(cfg: BenchConfig, models: List[str], from_status: bool = False, device: Optional[str] = None,
               dry_run: bool = False, io_factor: float = 0.85) -> dict:
     """Write {main bench_root}/calibration.json = {model: {input_px: cells/s}}. GPU benchmark
@@ -88,6 +110,26 @@ def calibrate(cfg: BenchConfig, models: List[str], from_status: bool = False, de
             cal.setdefault(m, {})[str(n)] = round(float(np.median(v)), 1)
             rows.append({"model": m, "input_px": n, "cells_per_s": round(float(np.median(v)), 1), "slides": len(v),
                          "source": "extraction jobs"})
+        # classification: GB/s of reading the embeddings and of joint training (bench/probe/run.py::streamed_gb);
+        # the 25th percentile, since these rates set time limits
+        load, stream = [], []
+        for p in (cfg.root / "results").glob("*/classify/**/_DONE.json"):
+            done = read_json(p) or {}
+            t = done.get("timing") or _timing_from_folds(cfg, p, done)
+            if t.get("train_s", 0) >= 60 and t.get("streamed_gb"):
+                stream.append(t["streamed_gb"] / t["train_s"])
+            if t.get("load_s", 0) >= 10 and t.get("load_gb"):
+                load.append(t["load_gb"] / t["load_s"])
+        c = cal.setdefault("_classify", {})
+        for name, v in (("load_gb_per_s", load), ("stream_gb_per_s", stream)):
+            if v:
+                c[name] = float(f"{np.percentile(v, 25):.4g}")
+                print(f"classify {name}: {c[name]} (25th percentile of {len(v)} jobs; "
+                      f"median {np.median(v):.3f})")
+        if not c:
+            cal.pop("_classify")
+        elif not rows:
+            rows.append({"model": "classify", "source": "classification jobs", **c})
     else:
         import torch
         device = device or ("cuda" if torch.cuda.is_available() else "cpu")

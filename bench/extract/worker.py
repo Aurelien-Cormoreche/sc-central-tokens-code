@@ -312,7 +312,7 @@ def run_extract_bin(cfg: BenchConfig, jobs: List[dict], device: str) -> int:
                 set_status(cfg, j, "done", model=model, input_px=n_px, stage=j["stage"], **info)
                 LOG.info("%s: %d cells in %s (%.0f cells/s)", j["key"], info["cells"],
                          fmt_hours(info["seconds"] / 3600), info["cells_per_s"])
-            except Exception as e:
+            except (Exception, SystemExit) as e:
                 failed += 1
                 LOG.error("%s FAILED: %s", j["key"], e)
                 set_status(cfg, j, "failed", error=f"{type(e).__name__}: {e}", traceback=traceback.format_exc()[-4000:])
