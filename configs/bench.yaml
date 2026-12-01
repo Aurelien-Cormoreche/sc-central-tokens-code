@@ -112,7 +112,10 @@ genexp:
 # Gate 1: `bench report` shows the suggestion; set `chosen` yourself before Stage 2/3.
 gate1:
   rule: {metric: macro_f1_present, over: within_cohort_tasks, split: test}
-  chosen: {model: null, readout: null}
+  # 2026-12-01: UNI2 central, not the rule's H-optimus central (0.526 vs 0.522: a tie, CI of the difference
+  # -0.009..+0.021, the lead from one JOHNSON fold). UNI2 central wins 32/43 within folds, 4/5 cross-cohort tasks,
+  # both gene-expression sets, and extracts 1.6x faster.
+  chosen: {model: uni2, readout: central}
 
 stage2:
   cohorts: [SPLIT, VANNAN]
