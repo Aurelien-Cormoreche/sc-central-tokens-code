@@ -6,10 +6,12 @@ the test macro F1 over present classes). Ranking on test scores is the user's ch
 flags every Stage 2-3 number as selected on test.
 
 Gate 2 (after Stage 2a): for the chosen (model, readout), the multicell tile size suggestion is
-the better of the 224 and 448 px single-cell inputs (mean over the Stage-2 within-cohort tasks).
+the better of the 224 and 448 px single-cell crops (mean over the Stage-2 within-cohort tasks; a
+crop size scores its best over the stage2.inputs modes, as 2b runs the tile in each of them).
 """
 from __future__ import annotations
 
+import re
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -66,19 +68,39 @@ def gate1(cfg: BenchConfig, summary: Optional[List[dict]] = None) -> dict:
                 x["complete"] for x in ranking)}
 
 
+_VARIANT = re.compile(r"^(fov|mc)(\d+)(?:_in(\d+))?$")
+
+
+def parse_variant(v: str) -> Optional[Tuple[str, int, Optional[int]]]:
+    """'fov056' -> ('fov', 56, None); 'fov448_in224' -> ('fov', 448, 224); 'mc448' -> ('mc', 448, None)."""
+    m = _VARIANT.match(v)
+    return (m[1], int(m[2]), int(m[3]) if m[3] else None) if m else None
+
+
 def gate2(cfg: BenchConfig, summary: Optional[List[dict]] = None) -> dict:
     ch = cfg.gate1.chosen
-    out = {"chosen_tile_px": cfg.stage2.multicell.tile_px, "suggested_tile_px": None, "by_fov": {}}
+    out = {"chosen_tile_px": cfg.stage2.multicell.tile_px, "suggested_tile_px": None, "by_fov": {},
+           "by_fov_resized": {}, "input_px": None}
     if ch.model is None:
         return out
+    n0 = cfg.models[ch.model].input_px
+    out["input_px"] = n0
     summary = summary if summary is not None else summarize_classify(classify_folds(cfg))
     by: Dict[int, List[float]] = {}
+    by_rs: Dict[int, List[float]] = {}
     for r in summary:
         if r["stage"] == "2a" and r["model"] == ch.model and r["readout"] == ch.readout:
-            fov = int(r["variant"].removeprefix("fov"))
-            by.setdefault(fov, []).append(r[cfg.gate1.rule.metric])
+            pv = parse_variant(r["variant"])
+            if pv is None or pv[0] != "fov":
+                continue
+            (by if pv[2] is None else by_rs).setdefault(pv[1], []).append(r[cfg.gate1.rule.metric])
     out["by_fov"] = {f: float(np.mean(v)) for f, v in sorted(by.items())}
-    cands = {f: v for f, v in out["by_fov"].items() if f in (224, 448)}
+    rs = {f: float(np.mean(v)) for f, v in by_rs.items()}
+    if rs and n0 in out["by_fov"]:
+        rs[n0] = out["by_fov"][n0]                      # a crop of input_px is the same either way
+    out["by_fov_resized"] = dict(sorted(rs.items()))
+    cands = {f: max(x for x in (out["by_fov"].get(f), rs.get(f)) if x is not None)
+             for f in (224, 448) if f in out["by_fov"] or f in rs}
     if len(cands) == 2:
         out["suggested_tile_px"] = max(cands, key=cands.get)
     return out

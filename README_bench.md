@@ -102,13 +102,16 @@ bench report                                       # $BENCH_ROOT/site/index.html
 #   Stage 2 and 3 commands refuse to run until it is set.
 
 # ── 3. Stage 2 (Gate-1 model, SPLIT + VANNAN, within-cohort) ──
-bench extract  --stage 2a          # input sizes 56/112/224/448 (rounded up to the patch; the native size reuses Stage 1)
+bench extract  --stage 2a          # crops of 56/112/224/448 px; the model's own size reuses Stage 1
 bench classify --stage 2a
 bench report
+#   stage2.inputs picks how a crop reaches the model (every listed mode runs):
+#     as_is   -> fov{F}: fed at F px (rounded up to the patch), position embeddings interpolated to the F/patch grid
+#     resized -> fov{F}_in{N}: resized to the model's input N (UNI2 224): native token grid, um per input px x F/N
 #   >>> GATE 2 <<<  Overview page, "Gate 2": 224 vs 448. Set in configs/bench.yaml:
 #       stage2:
 #         multicell: {tile_px: <224|448>}
-bench extract  --stage 2b          # multicell tiles, central readout
+bench extract  --stage 2b          # multicell tiles, central readout (mc{T}, and mc{T}_in{N} with resized)
 bench classify --stage 2b
 
 # ── 4. Stage 3 (Gate-1 model) ──
@@ -145,7 +148,7 @@ cross-cohort GenBio needs about 190 GB. Lower `--max-mem-gb` if the partition ca
 ```
 manifest/slides_inspect.{parquet,csv}  slides.parquet  cells/{slide}.parquet  class_counts*.json  provenance_*/
 darkspots/{slide}.npz|.png
-embeddings/stage{1,2a,2b}/{model}/{native|fov056|...|mc448}/{slide}/embeddings_dataset.h5
+embeddings/stage{1,2a,2b}/{model}/{native|fov056|...|fov448_in224|mc448}/{slide}/embeddings_dataset.h5
 results/{stage}/classify/{scheme}/{model}/{readout}/{variant}/[frac_{f}/seed_{s}/{probe}/]fold_{k}.json + _DONE.json
 results/3/subsets/{scheme}/{fold}/frac_{f}_seed_{s}.npz          # Stage-3 subsets as (slide, manifest row) pairs
 results/1/genexp/{set}/{model}/{readout}/native/fold_{k}/{result.json, _DONE.json, deepspot/}

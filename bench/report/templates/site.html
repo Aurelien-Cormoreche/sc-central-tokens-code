@@ -337,10 +337,14 @@ function pageOverview() {
       {key: "mean_spearman_all", label: "Spearman, all genes", fmt: f3}, {key: "ci", label: "95% CI (Pearson, all)", fmt: (_, r) => r.ci_lo == null ? "–" : `${f3(r.ci_lo)}–${f3(r.ci_hi)}`, csv: r => r.ci_lo == null ? "" : `${r.ci_lo}-${r.ci_hi}`},
       {key: "n_folds", label: "folds"}], [...gx].sort((a, b) => (a.set + a.model).localeCompare(b.set + b.model)),
       {name: "genexp_leaderboard", best: (r, c) => c.key === "mean_pearson_all" && r.mean_pearson_all === Math.max(...gx.filter(x => x.set === r.set).map(x => x.mean_pearson_all))})));
-  const fov = Object.entries(g2.by_fov || {}).map(([k, v]) => ({fov_px: Number(k), score: v}));
+  const asIs = g2.by_fov || {}, rsz = g2.by_fov_resized || {}, hasRs = Object.keys(rsz).length > 0;
+  const fov = uniq([...Object.keys(asIs), ...Object.keys(rsz)].map(Number)).sort((a, b) => a - b)
+    .map(f => ({fov_px: f, as_is: asIs[f] ?? null, resized: rsz[f] ?? null}));
+  const g2metric = M.gate1 && M.gate1.rule ? M.gate1.rule.metric : "score";
   out.push(el("section", {class: "card"}, el("h2", {}, "Gate 2 — multicell tile size"),
-    el("p", {class: "sub"}, `From the Stage-2a input-size results of the Gate-1 model (mean over the ${(M.stage2 && M.stage2.cohorts || []).join(" and ")} within-cohort tasks). Suggested tile: ${g2.suggested_tile_px ?? "needs 2a results at 224 and 448 px"}; set in config: ${g2.chosen_tile_px ?? "not set"} (stage2.multicell.tile_px).`),
-    table([{key: "fov_px", label: "input px"}, {key: "score", label: M.gate1 && M.gate1.rule ? M.gate1.rule.metric : "score", fmt: f3}], fov, {name: "gate2"})));
+    el("p", {class: "sub"}, `From the Stage-2a crop-size results of the Gate-1 model (mean over the ${(M.stage2 && M.stage2.cohorts || []).join(" and ")} within-cohort tasks, ${g2metric}). Suggested tile: ${g2.suggested_tile_px ?? "needs 2a results at 224 and 448 px"} (best of the input modes); set in config: ${g2.chosen_tile_px ?? "not set"} (stage2.multicell.tile_px).`),
+    table([{key: "fov_px", label: "crop px"}, {key: "as_is", label: "fed at crop size", fmt: f3},
+      ...(hasRs ? [{key: "resized", label: `resized to ${g2.input_px} px`, fmt: f3}] : [])], fov, {name: "gate2"})));
   return out;
 }
 
@@ -417,23 +421,34 @@ function pageStage2() {
   const out = [el("div", {class: "banner"}, "Model and readout were selected on test scores at Gate 1."), el("div", {class: "filters"}, metricFilter(render))];
   const rows = summ({stage: "2a"});
   const tasks = uniq(rows.map(r => r.task)).sort();
-  const fx = r => Number(r.variant.replace("fov", ""));
-  const series = tasks.slice(0, 3).map((t, i) => ({name: taskLabel(t), color: COLORS[i], points: rows.filter(r => r.task === t).map(r => ({x: fx(r), y: value(r, state.metric), lo: r.ci_lo != null && state.metric === "macro_f1_present" ? r.ci_lo : null, hi: state.metric === "macro_f1_present" ? r.ci_hi : null}))}));
-  out.push(el("section", {class: "card"}, el("h2", {}, "2a — input size at native resolution"),
-    el("p", {class: "sub"}, `Gate-1 model and readout, within-cohort leave-one-donor-out. Input sizes are rounded up to a multiple of the patch size; position embeddings are interpolated. Error bars: 95% bootstrap CI over test donors (macro F1 only).`),
-    lineChart(series, {xLog: 2, xLabel: "input size (px)", yLabel: MLABEL[state.metric]}),
-    table([{key: "task", fmt: taskLabel, cls: "l"}, {key: "variant", cls: "l"}, {key: "model", cls: "l"}, {key: "readout", cls: "l"}, {key: state.metric, label: MLABEL[state.metric], fmt: (_, r) => f3(value(r, state.metric))},
-      {key: "ci_lo", label: "CI low", fmt: f3}, {key: "ci_hi", label: "CI high", fmt: f3}, {key: "n_folds", label: "folds"}], rows, {name: "stage2a", onRow: r => detail({stage: "2a", task: r.task, variant: r.variant, model: r.model, readout: r.readout}, `${r.variant} — ${taskLabel(r.task)}`)})));
+  // variant: fov{F} (crop of F px fed at F px) or fov{F}_in{N} (resized to N px); mc{T}[_in{N}] for 2b tiles
+  const pv = v => { const m = /^(fov|mc)(\d+)(?:_in(\d+))?$/.exec(v || ""); return m ? {px: +m[2], input: m[3] ? +m[3] : null} : null; };
+  const nIn = uniq(rows.map(r => (pv(r.variant) || {}).input).filter(x => x != null))[0];
+  const modes = [{name: "fed at crop size", color: COLORS[0], has: p => p.input == null},
+    ...(nIn ? [{name: `resized to ${nIn} px`, color: COLORS[1], has: p => p.input === nIn || (p.input == null && p.px === nIn)}] : [])];
+  const pt = r => ({x: pv(r.variant).px, y: value(r, state.metric), lo: r.ci_lo != null && state.metric === "macro_f1_present" ? r.ci_lo : null, hi: state.metric === "macro_f1_present" ? r.ci_hi : null});
+  const charts = tasks.map(t => { const rt = rows.filter(r => r.task === t && pv(r.variant));
+    return el("div", {}, el("h3", {}, taskLabel(t)), lineChart(modes.map(m => ({name: m.name, color: m.color, points: rt.filter(r => m.has(pv(r.variant))).map(pt)})),
+      {xLog: 2, xLabel: "crop size (px)", yLabel: MLABEL[state.metric], width: 480})); });
+  const sk = r => `${r.task}|${r.resized ? 1 : 0}|${String(r.crop_px).padStart(5, "0")}`;     // task, as is first, crop size
+  const rowsT = rows.map(r => { const p = pv(r.variant) || {}; return {...r, crop_px: p.px, model_px: p.input ?? p.px, resized: p.input != null}; })
+    .sort((a, b) => sk(a).localeCompare(sk(b)));
+  out.push(el("section", {class: "card"}, el("h2", {}, "2a — crop size (field of view)"),
+    el("p", {class: "sub"}, `Gate-1 model and readout, within-cohort leave-one-donor-out. A crop of F px around each cell at the slide's pixel size, either fed at F px (rounded up to the patch size; position embeddings interpolated to the F/patch grid)${nIn ? ` or resized to the model's ${nIn} px input (native token grid; µm per input px × F/${nIn})` : ""}. Error bars: 95% bootstrap CI over test donors (macro F1 only).`),
+    el("div", {class: "grid2"}, charts),
+    table([{key: "task", fmt: taskLabel, cls: "l"}, {key: "variant", cls: "l"}, {key: "crop_px", label: "crop px"}, {key: "model_px", label: "model input px"}, {key: "readout", cls: "l"}, {key: state.metric, label: MLABEL[state.metric], fmt: (_, r) => f3(value(r, state.metric))},
+      {key: "ci_lo", label: "CI low", fmt: f3}, {key: "ci_hi", label: "CI high", fmt: f3}, {key: "n_folds", label: "folds"}], rowsT, {name: "stage2a", onRow: r => detail({stage: "2a", task: r.task, variant: r.variant, model: r.model, readout: r.readout}, `${r.variant} — ${taskLabel(r.task)}`)})));
   const mc = summ({stage: "2b"});
   const st = (D.status || []).filter(s => s.kind === "extract" && (s.stage === "2b" || s.stage === "2a") && s.state === "done");
   const passes = {}; st.filter(s => s.stage === "2b").forEach(s => { (passes[s.key.split("/")[3]] ||= []).push([s.tiles, s.cells]); });
-  const cmp = mc.map(r => { const t = Number(r.variant.replace("mc", "")); const single = rows.find(x => x.task === r.task && fx(x) === t);
+  const cmp = mc.map(r => { const q = pv(r.variant) || {}; const sv = "fov" + String(q.px).padStart(3, "0") + (q.input ? `_in${q.input}` : "");
+    const single = rows.find(x => x.task === r.task && x.variant === sv);
     const p = passes[r.variant] || []; const tiles = p.reduce((a, b) => a + (b[0] || 0), 0), cells = p.reduce((a, b) => a + (b[1] || 0), 0);
-    return {task: r.task, tile_px: t, multicell: value(r, state.metric), single_cell: single ? value(single, state.metric) : null,
+    return {task: r.task, variant: r.variant, tile_px: q.px, model_px: q.input ?? q.px, multicell: value(r, state.metric), single_cell: single ? value(single, state.metric) : null,
       forward_per_cell: cells ? tiles / cells : null}; });
   out.push(el("section", {class: "card"}, el("h2", {}, "2b — multicell vs single cell"),
-    el("p", {class: "sub"}, "One forward pass per tile; each cell reads the 2×2 tokens nearest its centroid. Single cell = the 2a result at the same input size."),
-    table([{key: "task", fmt: taskLabel, cls: "l"}, {key: "tile_px", label: "tile px"}, {key: "multicell", label: "multicell", fmt: f3},
+    el("p", {class: "sub"}, "One forward pass per tile; each cell reads the 2×2 tokens nearest its centroid. Single cell = the 2a result with the same crop size and model input."),
+    table([{key: "task", fmt: taskLabel, cls: "l"}, {key: "variant", cls: "l"}, {key: "tile_px", label: "tile px"}, {key: "model_px", label: "model input px"}, {key: "multicell", label: "multicell", fmt: f3},
       {key: "single_cell", label: "single cell", fmt: f3}, {key: "forward_per_cell", label: "forward passes per cell (multicell)", fmt: v => v == null ? "–" : v.toFixed(3)}], cmp, {name: "stage2b"})));
   return out;
 }

@@ -108,6 +108,21 @@ class _Writer:
             raise self.err
 
 
+def resize_crops(x: torch.Tensor, size: int) -> torch.Tensor:
+    """(B, n, n, 3) uint8 -> (B, size, size, 3) uint8, bilinear (antialiased when shrinking), like
+    torchvision's Resize on a PIL image. The crop centre stays the image centre (align_corners=False)."""
+    if x.shape[1] == size and x.shape[2] == size:
+        return x
+    y = torch.nn.functional.interpolate(x.permute(0, 3, 1, 2).float(), size=(size, size), mode="bilinear",
+                                        align_corners=False, antialias=size < x.shape[1])
+    return y.round_().clamp_(0, 255).to(torch.uint8).permute(0, 2, 3, 1)
+
+
+def crop_px(job: dict, enc: Encoder) -> int:
+    """Pixels read per crop or tile (stage-2 `resized` variants read more or fewer than the model input)."""
+    return int(job.get("crop_px") or enc.input_px)
+
+
 def _to_np(out: Dict[str, torch.Tensor], dtype) -> Dict[str, np.ndarray]:
     return {k: v.to(torch.float16 if dtype == "float16" else torch.float32).cpu().numpy() for k, v in out.items()}
 
@@ -134,7 +149,7 @@ def _cells(cfg: BenchConfig, job: dict):
 
 def extract_slide(cfg: BenchConfig, enc: Encoder, job: dict, row: dict, max_cells: Optional[int] = None) -> dict:
     t0 = time.time()
-    n_px = enc.input_px
+    n_px = crop_px(job, enc)                  # crop size read; resized to enc.input_px before the forward if different
     df = _cells(cfg, job)
     rows, mhash = planner.expected(cfg, job["stage"], job["slide"])
     if len(df) != rows:
@@ -144,7 +159,10 @@ def extract_slide(cfg: BenchConfig, enc: Encoder, job: dict, row: dict, max_cell
     order = emission_order(regions)
     dims = {k: v for k, v in enc.dims.items() if k in job["readouts"]}
     cuda = enc.device.type == "cuda"
-    bs = max(1, int(cfg.models[job["model"]].batch_size * min(64.0, (cfg.models[job["model"]].input_px / n_px) ** 2)))
+    m = cfg.models[job["model"]]
+    bs = max(1, int(m.batch_size * min(64.0, (m.input_px / enc.input_px) ** 2)))
+    if n_px > enc.input_px:                   # big crops resized down: keep the uint8 batch and its float copy small
+        bs = max(1, min(bs, int(bs * (enc.input_px / n_px) ** 2 * 4)))
     writer = H5Writer(job["out"], len(df), dims, _meta_arrays(df, order), cfg.storage.dtype, tag=job["key"].replace("/", "_")[-60:])
     wt = _Writer(writer)
     try:
@@ -160,7 +178,7 @@ def extract_slide(cfg: BenchConfig, enc: Encoder, job: dict, row: dict, max_cell
                 batch = torch.cat(pend) if len(pend) > 1 else pend[0]
                 take, rest = batch[:bs], batch[bs:]
                 pend, n_pend = ([rest] if len(rest) else []), len(rest)
-                out = enc.encode(take, central="central" in dims)
+                out = enc.encode(resize_crops(take, enc.input_px), central="central" in dims)
                 out = {k: v for k, v in out.items() if k in dims}
                 wt.put(written, _to_np(out, cfg.storage.dtype))
                 written += len(take)
@@ -202,15 +220,18 @@ def _num(v) -> float:
 
 def _attrs(cfg, enc: Encoder, job, row, mhash, secs, n) -> dict:
     g = git_state()
+    c = crop_px(job, enc)
+    ex_mpp = _num(row.get("mpp")) / float(row["scale"])
+    resized = f"; the {c} px crop resized to {enc.input_px} px (bilinear)" if c != enc.input_px else ""
     return {
         "model": job["model"], "revision": str(enc.revision or ""), "stage": job["stage"], "variant": job["variant"],
-        "slide": job["slide"], "input_px": enc.input_px, "patch": enc.patch, "grid": enc.grid,
+        "slide": job["slide"], "input_px": enc.input_px, "crop_px": c, "patch": enc.patch, "grid": enc.grid,
         "scale": float(row["scale"]), "native_mpp": _num(row.get("mpp")),
-        "extraction_mpp": _num(row.get("mpp")) / float(row["scale"]), "mpp_source": str(row.get("mpp_source") or ""),
+        "extraction_mpp": ex_mpp, "input_mpp": ex_mpp * c / enc.input_px, "mpp_source": str(row.get("mpp_source") or ""),
         "readouts": list(job["readouts"]), "precision": enc.precision,
         "readout_cls": "model-card standard embedding",
         "readout_central": ("mean of the 2x2 tokens nearest each cell in its multicell tile" if job["multicell"]
-                            else "mean of the central 2x2 tokens (1 token for odd grids); crop centred on the cell"),
+                            else "mean of the central 2x2 tokens (1 token for odd grids); crop centred on the cell") + resized,
         "manifest_hash": mhash, "config_hash": cfg.section_hash("geometry", "resolution", "filters", "mapping"),
         "git_commit": g["commit"] or "", "git_dirty": g["dirty"], "torch": package_versions().get("torch") or "",
         "timm": package_versions().get("timm") or "", "seconds": round(secs, 1),
@@ -222,7 +243,7 @@ def _attrs(cfg, enc: Encoder, job, row, mhash, secs, n) -> dict:
 
 def extract_multicell_slide(cfg: BenchConfig, enc: Encoder, job: dict, row: dict) -> dict:
     t0 = time.time()
-    t_px = enc.input_px
+    t_px = crop_px(job, enc)                  # tile size read; resized to enc.input_px before the forward if different
     s_px = int(round(t_px * cfg.stage2.multicell.central_frac))
     margin = (t_px - s_px) // 2
     df = _cells(cfg, job)
@@ -238,13 +259,16 @@ def extract_multicell_slide(cfg: BenchConfig, enc: Encoder, job: dict, row: dict
     bounds = list(zip(starts, np.r_[starts[1:], len(order)]))
     px, py = ex[order] - np.repeat([t[0] for t in tiles], np.diff(np.r_[starts, len(order)])), \
         ey[order] - np.repeat([t[1] for t in tiles], np.diff(np.r_[starts, len(order)]))
-    tok_idx = torch.from_numpy(nearest_2x2_flat(px, py, enc.patch, enc.grid)).to(enc.device)
+    k = enc.input_px / t_px                   # tile px -> model input px
+    tok_idx = torch.from_numpy(nearest_2x2_flat(px * k, py * k, enc.patch, enc.grid)).to(enc.device)
     dims = {"central": enc.dims["central"]}
     writer = H5Writer(job["out"], len(df), dims, _meta_arrays(df, order), cfg.storage.dtype, tag=job["key"].replace("/", "_")[-60:])
     wt = _Writer(writer)
     cuda = enc.device.type == "cuda"
     m = cfg.models[job["model"]]
-    bt = max(1, int(m.batch_size * min(16.0, (m.input_px / t_px) ** 2)))
+    bt = max(1, int(m.batch_size * min(16.0, (m.input_px / enc.input_px) ** 2)))
+    if t_px > enc.input_px:
+        bt = max(1, min(bt, int(bt * (enc.input_px / t_px) ** 2 * 4)))
     try:
         ds = _Regions(row["wsi_path"], float(row["scale"]), [(x, y, t_px, t_px) for x, y in tiles], pad_outside=True)
         buf, buf_ids, written = [], [], 0
@@ -253,7 +277,7 @@ def extract_multicell_slide(cfg: BenchConfig, enc: Encoder, job: dict, row: dict
             nonlocal buf, buf_ids, written
             if not buf or (len(buf) < bt and not force):
                 return
-            toks = enc.tokens(torch.stack(buf))                      # (B, g*g, D)
+            toks = enc.tokens(resize_crops(torch.stack(buf), enc.input_px))   # (B, g*g, D)
             for b, ti in enumerate(buf_ids):
                 a, z = bounds[ti]
                 emb = toks[b][tok_idx[a:z]].mean(dim=1)              # (k, D)

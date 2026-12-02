@@ -145,11 +145,11 @@ def plan_jobs(cfg: BenchConfig, stage: str, models: List[str], slides: List[Slid
         m, r = require_gate1(cfg)
         s2 = stage2_slides(cfg, slides)
         if stage in ("2", "2a"):
-            for v, _, _ in planner.stage_variants(cfg, "2a", m):
-                jobs.append(_make_job(cfg, "2a", "within", m, r, v, s2))
+            for v in planner.stage_variants(cfg, "2a", m):
+                jobs.append(_make_job(cfg, "2a", "within", m, r, v.name, s2))
         if stage in ("2", "2b") and cfg.stage2.multicell.tile_px is not None:
-            v = planner.stage_variants(cfg, "2b", m)[0][0]
-            jobs.append(_make_job(cfg, "2b", "within", m, "central", v, s2))
+            for v in planner.stage_variants(cfg, "2b", m):
+                jobs.append(_make_job(cfg, "2b", "within", m, "central", v.name, s2))
     elif stage == "3":
         m, r = require_gate1(cfg)
         for p, schemes in cfg.stage3.probes.items():

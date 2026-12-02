@@ -457,7 +457,7 @@ def make_synthetic(work: Path, seed: int = 0) -> Path:
                      "grid": {"lr": [1e-2, 1e-3], "weight_decay": [1e-4], "loss_weights": ["none", "by_cell_type"]}},
         "genexp": {"sets": {"GX": {"cohort": "A"}}, "num_genes": 20, "top": [5, 10, 20], "hvg_max_genes": 30,
                    "readout": "auto"},
-        "stage2": {"cohorts": ["A", "B"], "fov_px": [16, 32, 64]},
+        "stage2": {"cohorts": ["A", "B"], "fov_px": [16, 32, 64], "inputs": ["as_is", "resized"]},
         "stage3": {"fractions": [0.1, 1.0], "seeds": [0, 1], "mlp": {"hidden": 16, "grid": {
             "lr": [1e-2], "weight_decay": [1e-4], "loss_weights": ["none"]}}},
     }
@@ -498,6 +498,31 @@ def run_synthetic(out: Optional[str] = None, keep: bool = False) -> int:
                   + ", ".join(f"{s}={sum(f['stage'] == s for f in d['classify_folds'])}" for s in stages))
             return 0 if stages == want and "classify_summary" in html else 1
         _step(results, "site holds stage 1, 2a, 2b, 3 results", check_site)
+
+        def check_resized():
+            import h5py
+            from bench.extract.store import embeddings_path
+            from bench.report.collect import collect
+            n0 = g.models["tiny"].input_px
+            want = {f"fov{f:03d}_in{n0}" for f in g.stage2.fov_px if f != n0}
+            bad = []
+            for v in sorted(want):
+                for p in sorted((g.root / "embeddings" / "stage2a" / "tiny" / v).glob("*/embeddings_dataset.h5")):
+                    with h5py.File(p, "r") as f:
+                        a = f.attrs
+                        if (int(a["input_px"]), int(a["crop_px"]), int(a["grid"])) != (n0, int(v[3:6]), n0 // g.models["tiny"].patch):
+                            bad.append(f"{v}/{p.parent.name}: {dict(input_px=a['input_px'], crop_px=a['crop_px'])}")
+                    same = embeddings_path(g.root, "2a", "tiny", v.split("_")[0], p.parent.name)
+                    with h5py.File(p, "r") as f, h5py.File(same, "r") as h:   # fed as is: other pixels, other numbers
+                        if np.allclose(f["embeddings_central"][()], h["embeddings_central"][()]):
+                            bad.append(f"{v}/{p.parent.name}: same embeddings as {same.parent.parent.name}")
+            got = {f["variant"] for f in collect(g)["classify_folds"] if f["stage"] in ("2a", "2b")}
+            print(f"  resized variants classified: {sorted(x for x in got if '_in' in x)}")
+            missing = (want | {f"mc{g.stage2.multicell.tile_px}_in{n0}"}) - got
+            for b in bad + [f"not classified: {m}" for m in sorted(missing)]:
+                print("  " + b)
+            return 0 if not bad and not missing else 1
+        _step(results, "stage-2 resized crops: model input size, crop size recorded, classified", check_resized)
 
         def check_darkspot_drop():
             from bench.data.manifest import load_cells

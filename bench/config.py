@@ -248,7 +248,26 @@ class Stage2(_Strict):
     cohorts: List[str] = Field(default_factory=lambda: ["SPLIT", "VANNAN"])
     fov_px: List[int] = Field(default_factory=lambda: [56, 112, 224, 448])
     round_to_patch: Literal["up", "down", "nearest"] = "up"
+    # How a crop (2a) or tile (2b) of F px reaches the model; every listed mode runs.
+    #   as_is   -- fed at F px (rounded to the patch): variant fov{F} / mc{T}; position embeddings interpolated
+    #   resized -- resized to the model's input_px N: variant fov{F}_in{N} / mc{T}_in{N}; native token grid,
+    #              um per input px scaled by F/N. F == N is the same file either way.
+    inputs: List[Literal["as_is", "resized"]] = Field(default_factory=lambda: ["as_is"])
     multicell: Multicell = Field(default_factory=Multicell)
+
+    @field_validator("fov_px")
+    @classmethod
+    def _even(cls, v: List[int]) -> List[int]:
+        if any(f <= 0 or f % 2 for f in v):
+            raise ValueError(f"stage2.fov_px must be positive even sizes (crops are centred on the cell): {v}")
+        return v
+
+    @field_validator("inputs")
+    @classmethod
+    def _inputs(cls, v: List[str]) -> List[str]:
+        if not v or len(set(v)) != len(v):
+            raise ValueError(f"stage2.inputs: one or both of as_is, resized, no repeats: {v}")
+        return v
 
 
 class MlpCfg(_Strict):

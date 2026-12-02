@@ -3,9 +3,11 @@
 Variants
   stage 1 : native        -- N = model input_px, every extracted cell (incl. unlabelled cells on
                              gene-expression slides), readouts cls + central
-  stage 2a: fov{F:03d}    -- N = F rounded to the patch size (stage2.round_to_patch), labelled cells
-                             of stage2.cohorts; F == input_px reuses the stage-1 file
+  stage 2a: fov{F:03d}    -- crops of F px fed at N = F rounded to the patch size (stage2.round_to_patch),
+                             labelled cells of stage2.cohorts; N == input_px reuses the stage-1 file
+            fov{F:03d}_in{N} -- crops of F px resized to N = the model's input_px (stage2.inputs: resized)
   stage 2b: mc{T}         -- multicell tiles of T px (stage2.multicell.tile_px), central readout only
+            mc{T}_in{N}   -- the same tiles resized to N = input_px (stage2.inputs: resized)
 Cost = cells / throughput(model, N) + per-slide overhead; throughput from calibration.json
 (written by `bench smoke`), else the config prior scaled by (input_px / N)^2.
 """
@@ -13,7 +15,7 @@ from __future__ import annotations
 
 import functools
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, NamedTuple, Optional, Tuple
 
 import numpy as np
 
@@ -43,32 +45,51 @@ def cells_per_s(cfg: BenchConfig, model: str, n: int) -> float:
     return m.cells_per_s * min(max(factor, 1 / 64), 8.0)
 
 
-def stage_variants(cfg: BenchConfig, stage: str, model: str) -> List[Tuple[str, int, Optional[Tuple[str, str]]]]:
-    """[(variant, N, alias)] -- alias = (stage, variant) of an existing file to reuse instead."""
+class Variant(NamedTuple):
+    name: str
+    n: int                                  # model input px: the encoder is built at this size
+    alias: Optional[Tuple[str, str]]        # (stage, variant) of an existing file to reuse instead
+    crop: int                               # px read per crop (2a) or tile (2b); resized to n when they differ
+
+
+def stage_variants(cfg: BenchConfig, stage: str, model: str) -> List[Variant]:
     m = cfg.models[model]
+    n0 = m.input_px
     if stage == "1":
-        return [("native", m.input_px, None)]
+        return [Variant("native", n0, None, n0)]
+    out: List[Variant] = []
     if stage == "2a":
-        out = []
-        for f in cfg.stage2.fov_px:
-            n = round_to_patch(f, m.patch, cfg.stage2.round_to_patch)
-            out.append((f"fov{f:03d}", n, ("1", "native") if n == m.input_px else None))
+        for mode in cfg.stage2.inputs:
+            for f in cfg.stage2.fov_px:
+                if mode == "as_is":
+                    n = round_to_patch(f, m.patch, cfg.stage2.round_to_patch)
+                    v = Variant(f"fov{f:03d}", n, ("1", "native") if n == n0 else None, n)
+                elif f == n0:
+                    v = Variant(f"fov{f:03d}", n0, ("1", "native"), n0)
+                else:
+                    v = Variant(f"fov{f:03d}_in{n0}", n0, None, f)
+                if v.name not in {x.name for x in out}:
+                    out.append(v)
         return out
     if stage == "2b":
         t = cfg.stage2.multicell.tile_px
         if t is None:
             raise SystemExit("stage2.multicell.tile_px is not set (Gate 2): pick 224 or 448 from the 2a results "
                              "(`bench report`, Overview > Gate 2) and set it in the config")
-        return [(f"mc{t}", t, None)]
+        for mode in cfg.stage2.inputs:
+            v = Variant(f"mc{t}", t, None, t) if mode == "as_is" or t == n0 else Variant(f"mc{t}_in{n0}", n0, None, t)
+            if v.name not in {x.name for x in out}:
+                out.append(v)
+        return out
     raise ValueError(f"unknown stage {stage!r}")
 
 
 def resolve_path(cfg: BenchConfig, stage: str, model: str, variant: str, slide: str) -> Path:
     """Where the embeddings of (stage, model, variant) live for a slide, following 2a aliases."""
     if stage == "2a":
-        for v, _, alias in stage_variants(cfg, "2a", model):
-            if v == variant and alias:
-                return embeddings_path(cfg.root, alias[0], model, alias[1], slide)
+        for v in stage_variants(cfg, "2a", model):
+            if v.name == variant and v.alias:
+                return embeddings_path(cfg.root, v.alias[0], model, v.alias[1], slide)
     return embeddings_path(cfg.root, stage, model, variant, slide)
 
 
@@ -114,14 +135,14 @@ def plan_jobs(cfg: BenchConfig, stage: str, models: List[str], slides: List[Slid
         slides = stage2_slides(cfg, slides)
     jobs = []
     for model in models:
-        for variant, n, alias in stage_variants(cfg, stage, model):
+        for variant, n, alias, crop in stage_variants(cfg, stage, model):
             if alias:
                 continue  # reuses the stage-1 file (status checks it)
             cps = cells_per_s(cfg, model, n)
             for s in slides:
                 rows, h = expected(cfg, stage, s.slide)
                 if stage == "2b":
-                    units = _n_tiles(cfg, s.slide, n)
+                    units = _n_tiles(cfg, s.slide, crop)
                     est = units / cps + cfg.extract.slide_overhead_s
                 else:
                     est = rows / cps + cfg.extract.slide_overhead_s
@@ -130,7 +151,7 @@ def plan_jobs(cfg: BenchConfig, stage: str, models: List[str], slides: List[Slid
                 jobs.append({
                     "kind": "extract", "key": f"extract/{stage}/{model}/{variant}/{s.slide}",
                     "group": f"{model}/{variant}", "stage": stage, "model": model, "variant": variant,
-                    "input_px": n, "slide": s.slide, "cohort": s.cohort, "n_cells": rows, "rows": rows, "hash": h,
+                    "input_px": n, "crop_px": crop, "slide": s.slide, "cohort": s.cohort, "n_cells": rows, "rows": rows, "hash": h,
                     "readouts": list(readouts_for(cfg, stage)), "multicell": stage == "2b",
                     "est_s": est, "out_gb": rows * width * 2 / 1e9,
                     "out": str(embeddings_path(cfg.root, stage, model, variant, s.slide)),

@@ -121,6 +121,10 @@ stage2:
   cohorts: [SPLIT, VANNAN]
   fov_px: [56, 112, 224, 448]
   round_to_patch: up
+  # as_is: a crop of F px is fed at F px (fov{F}; position embeddings interpolated). resized: the same crop is resized
+  # to the model's input_px (fov{F}_in{N}; UNI2 N = 224: native token grid, um per input px x F/N). Both run; F == N
+  # is one file (the stage-1 one). Same for the 2b tiles (mc{T}, mc{T}_in{N}).
+  inputs: [as_is, resized]
   multicell: {tile_px: null, central_frac: 0.5}   # Gate 2: set tile_px (224 or 448) from the 2a results
 
 stage3:
