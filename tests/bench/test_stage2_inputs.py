@@ -126,3 +126,57 @@ def test_gate2_reads_both_input_modes(cfg):
     assert g["suggested_tile_px"] == 448                  # 448 resized beats 224
     g = gate2(c, [r for r in rows if "_in" not in r["variant"]])
     assert g["suggested_tile_px"] == 224 and g["by_fov_resized"] == {}
+
+
+# ── stage2.readouts: which readouts are classified at 2a ──
+
+def _readouts(cfg, readouts, chosen=("uni2", "central")):
+    d = cfg.dump()
+    d.pop("source", None)
+    d["stage2"]["readouts"] = readouts
+    d["gate1"]["chosen"] = {"model": chosen[0], "readout": chosen[1]}
+    return BenchConfig.model_validate(d)
+
+
+def test_stage2_readouts_always_include_the_gate1_one_first(cfg):
+    from bench.probe.run import stage2_readouts
+    assert stage2_readouts(_readouts(cfg, None)) == ["central"]
+    assert stage2_readouts(_readouts(cfg, ["cls", "central"])) == ["central", "cls"]
+    assert stage2_readouts(_readouts(cfg, ["cls"])) == ["central", "cls"]          # Gate 2 needs the Gate-1 one
+    assert stage2_readouts(_readouts(cfg, ["central", "cls"], ("uni2", "cls"))) == ["cls", "central"]
+
+
+def test_stage2_readouts_validation(cfg):
+    for bad in ([], ["cls", "cls"], ["nucleus"]):
+        with pytest.raises(ValueError):
+            _readouts(cfg, bad)
+    d = cfg.dump()
+    d.pop("source", None)
+    d["readouts"] = ["central"]
+    d["gate1"]["chosen"] = {"model": "uni2", "readout": "central"}
+    d["stage2"]["readouts"] = ["cls", "central"]                                    # the 2a files would lack cls
+    with pytest.raises(ValueError, match="not in readouts"):
+        BenchConfig.model_validate(d)
+
+
+def test_classify_2a_plans_every_variant_for_every_readout(cfg, monkeypatch):
+    from bench.probe import run
+    monkeypatch.setattr(run, "_make_job", lambda c, stage, scheme, m, r, v, s: (stage, m, r, v))
+    monkeypatch.setattr(run, "stage2_slides", lambda c, s: s)
+    c = _readouts(_with(cfg, ["as_is", "resized"], tile=448), ["cls", "central"])
+    names = [v.name for v in stage_variants(c, "2a", "uni2")]
+    jobs = run.plan_jobs(c, "2", ["uni2"], [])
+    assert jobs[:len(names)] == [("2a", "uni2", "central", v) for v in names]      # Gate-1 readout first
+    assert jobs[len(names):2 * len(names)] == [("2a", "uni2", "cls", v) for v in names]
+    assert jobs[2 * len(names):] == [("2b", "uni2", "central", "mc448"), ("2b", "uni2", "central", "mc448_in224")]
+    # null: the Gate-1 readout alone (what ran before the option existed)
+    assert {j[2] for j in run.plan_jobs(_readouts(cfg, None), "2a", ["uni2"], [])} == {"central"}
+
+
+def test_gate2_reads_the_gate1_readout_only(cfg):
+    c = _readouts(_with(cfg, ["as_is", "resized"]), ["cls", "central"])
+    rows = [_row(t, v, s) for t in ("within:SPLIT", "within:VANNAN") for v, s in (("fov224", 0.55), ("fov448", 0.53))]
+    rows += [{**_row(t, v, s), "readout": "cls"} for t in ("within:SPLIT", "within:VANNAN")
+             for v, s in (("fov224", 0.40), ("fov448", 0.70))]                      # CLS would pick 448
+    g = gate2(c, rows)
+    assert g["by_fov"] == {224: pytest.approx(0.55), 448: pytest.approx(0.53)} and g["suggested_tile_px"] == 224

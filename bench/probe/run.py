@@ -44,6 +44,12 @@ def require_gate1(cfg: BenchConfig) -> tuple:
     return ch.model, ch.readout
 
 
+def stage2_readouts(cfg: BenchConfig) -> List[str]:
+    """Readouts classified at 2a: the Gate-1 one first (Gate 2 reads it), then the others of stage2.readouts."""
+    _, r = require_gate1(cfg)
+    return [r] + [x for x in (cfg.stage2.readouts or []) if x != r]
+
+
 # ── planning ──
 
 def _scheme_slides(cfg: BenchConfig, stage: str, slides: List[Slide]) -> List[Slide]:
@@ -142,11 +148,12 @@ def plan_jobs(cfg: BenchConfig, stage: str, models: List[str], slides: List[Slid
                 for r in cfg.readouts:
                     jobs.append(_make_job(cfg, "1", scheme, m, r, "native", slides))
     elif stage in ("2", "2a", "2b"):
-        m, r = require_gate1(cfg)
+        m, _ = require_gate1(cfg)
         s2 = stage2_slides(cfg, slides)
         if stage in ("2", "2a"):
-            for v in planner.stage_variants(cfg, "2a", m):
-                jobs.append(_make_job(cfg, "2a", "within", m, r, v.name, s2))
+            for r in stage2_readouts(cfg):
+                for v in planner.stage_variants(cfg, "2a", m):
+                    jobs.append(_make_job(cfg, "2a", "within", m, r, v.name, s2))
         if stage in ("2", "2b") and cfg.stage2.multicell.tile_px is not None:
             for v in planner.stage_variants(cfg, "2b", m):
                 jobs.append(_make_job(cfg, "2b", "within", m, "central", v.name, s2))

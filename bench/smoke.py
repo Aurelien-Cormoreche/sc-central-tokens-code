@@ -457,7 +457,8 @@ def make_synthetic(work: Path, seed: int = 0) -> Path:
                      "grid": {"lr": [1e-2, 1e-3], "weight_decay": [1e-4], "loss_weights": ["none", "by_cell_type"]}},
         "genexp": {"sets": {"GX": {"cohort": "A"}}, "num_genes": 20, "top": [5, 10, 20], "hvg_max_genes": 30,
                    "readout": "auto"},
-        "stage2": {"cohorts": ["A", "B"], "fov_px": [16, 32, 64], "inputs": ["as_is", "resized"]},
+        "stage2": {"cohorts": ["A", "B"], "fov_px": [16, 32, 64], "inputs": ["as_is", "resized"],
+                   "readouts": ["cls", "central"]},
         "stage3": {"fractions": [0.1, 1.0], "seeds": [0, 1], "mlp": {"hidden": 16, "grid": {
             "lr": [1e-2], "weight_decay": [1e-4], "loss_weights": ["none"]}}},
     }
@@ -523,6 +524,18 @@ def run_synthetic(out: Optional[str] = None, keep: bool = False) -> int:
                 print("  " + b)
             return 0 if not bad and not missing else 1
         _step(results, "stage-2 resized crops: model input size, crop size recorded, classified", check_resized)
+
+        def check_stage2_readouts():
+            from bench.extract.planner import stage_variants
+            from bench.report.collect import collect
+            got = {(f["stage"], f["variant"], f["readout"]) for f in collect(g)["classify_folds"] if f["stage"] in ("2a", "2b")}
+            want = {("2a", v.name, r) for v in stage_variants(g, "2a", "tiny") for r in ("cls", "central")}
+            want |= {("2b", v.name, "central") for v in stage_variants(g, "2b", "tiny")}
+            print(f"  stage-2 (variant, readout) classified: {len(got)}, expected {len(want)}")
+            for x in sorted(want ^ got):
+                print(f"  {'missing' if x in want else 'unexpected'}: {x}")
+            return 0 if got == want else 1
+        _step(results, "stage-2a classified for both readouts (cls, central), 2b central only", check_stage2_readouts)
 
         def check_darkspot_drop():
             from bench.data.manifest import load_cells

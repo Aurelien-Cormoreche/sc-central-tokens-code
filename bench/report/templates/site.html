@@ -204,7 +204,11 @@ function niceTicks(lo, hi, n = 4) {
   const ticks = []; for (let v = a; v <= b + step / 2; v += step) ticks.push(+v.toFixed(dec + 2));
   return {ticks, dec};
 }
-function lineChart(series, {xLog = 10, xFmt = String, yLabel = "", xLabel = "", height = 260, width = 640, bounded = true} = {}) {
+// a series' key in legends and tooltips: a short bar, dashed for a dashed series
+const swatch = (s, w = 12) => el("i", {style: `display:inline-block;width:${w}px;height:3px;border-radius:2px;vertical-align:middle;margin-right:6px;background:${
+  s.dash ? `repeating-linear-gradient(90deg, ${s.color} 0 4px, transparent 4px 6px)` : s.color}`});
+// series: [{name, color, points: [{x, y, lo?, hi?}], dash?}]; dodge = px between series at one x (keeps error bars apart)
+function lineChart(series, {xLog = 10, xFmt = String, yLabel = "", xLabel = "", height = 260, width = 640, bounded = true, dodge = 0} = {}) {
   const W = width, H = height, L = 64, R = 16, T = 12, B = 40;
   const pts = series.flatMap(s => s.points);
   if (!pts.length) return el("div", {class: "empty"}, "No results yet.");
@@ -226,14 +230,15 @@ function lineChart(series, {xLog = 10, xFmt = String, yLabel = "", xLabel = "", 
   xs.forEach(x => { const t = svgEl("text", {x: X(x), y: H - B + 16, "text-anchor": "middle"}); t.textContent = xFmt(x); svg.append(t); });
   const xl = svgEl("text", {x: (L + W - R) / 2, y: H - 6, "text-anchor": "middle"}); xl.textContent = xLabel; svg.append(xl);
   const yl = svgEl("text", {x: 12, y: (T + H - B) / 2, transform: `rotate(-90 12 ${(T + H - B) / 2})`, "text-anchor": "middle"}); yl.textContent = yLabel; svg.append(yl);
-  series.forEach(s => {
+  series.forEach((s, k) => {
     const p = [...s.points].sort((a, b) => a.x - b.x);
+    const SX = x => X(x) + (k - (series.length - 1) / 2) * dodge;
     p.forEach(q => { if (q.lo != null && q.hi != null && q.hi > q.lo) {
-      svg.append(svgEl("line", {x1: X(q.x), x2: X(q.x), y1: Y(q.lo), y2: Y(q.hi), stroke: s.color, "stroke-width": 1.5, opacity: .7}));
-      [q.lo, q.hi].forEach(v => svg.append(svgEl("line", {x1: X(q.x) - 3, x2: X(q.x) + 3, y1: Y(v), y2: Y(v), stroke: s.color, "stroke-width": 1.5, opacity: .7}))); } });
-    if (p.length > 1) svg.append(svgEl("path", {d: p.map((q, i) => (i ? "L" : "M") + X(q.x) + " " + Y(q.y)).join(" "),
-      fill: "none", stroke: s.color, "stroke-width": 2, "stroke-linejoin": "round"}));
-    p.forEach(q => svg.append(svgEl("circle", {cx: X(q.x), cy: Y(q.y), r: 4, fill: s.color, stroke: "var(--surface)", "stroke-width": 2})));
+      svg.append(svgEl("line", {x1: SX(q.x), x2: SX(q.x), y1: Y(q.lo), y2: Y(q.hi), stroke: s.color, "stroke-width": 1.5, opacity: .7}));
+      [q.lo, q.hi].forEach(v => svg.append(svgEl("line", {x1: SX(q.x) - 3, x2: SX(q.x) + 3, y1: Y(v), y2: Y(v), stroke: s.color, "stroke-width": 1.5, opacity: .7}))); } });
+    if (p.length > 1) svg.append(svgEl("path", {d: p.map((q, i) => (i ? "L" : "M") + SX(q.x) + " " + Y(q.y)).join(" "),
+      fill: "none", stroke: s.color, "stroke-width": 2, "stroke-linejoin": "round", ...(s.dash ? {"stroke-dasharray": "6 4"} : {})}));
+    p.forEach(q => svg.append(svgEl("circle", {cx: SX(q.x), cy: Y(q.y), r: 4, fill: s.color, stroke: "var(--surface)", "stroke-width": 2})));
   });
   const hair = svgEl("line", {y1: T, y2: H - B, stroke: "var(--axis)", "stroke-width": 1, visibility: "hidden"}); svg.append(hair);
   const hit = svgEl("rect", {x: L, y: T, width: W - L - R, height: H - T - B, fill: "transparent"}); svg.append(hit);
@@ -242,11 +247,10 @@ function lineChart(series, {xLog = 10, xFmt = String, yLabel = "", xLabel = "", 
     const x = xs.reduce((a, c) => Math.abs(X(c) - px) < Math.abs(X(a) - px) ? c : a, xs[0]);
     hair.setAttribute("x1", X(x)); hair.setAttribute("x2", X(x)); hair.setAttribute("visibility", "visible");
     tip(e, [el("div", {style: "color:var(--ink-2)"}, `${xLabel} ${xFmt(x)}`), ...series.map(s => { const q = s.points.find(p => p.x === x);
-      return el("div", {}, el("i", {style: `display:inline-block;width:10px;height:3px;background:${s.color};margin-right:6px;vertical-align:middle`}),
-        el("b", {}, q ? f3(q.y) : "–"), " ", s.name, q && q.lo != null ? ` (${f3(q.lo)}–${f3(q.hi)})` : ""); })]);
+      return el("div", {}, swatch(s, 14), el("b", {}, q ? f3(q.y) : "–"), " ", s.name, q && q.lo != null ? ` (${f3(q.lo)}–${f3(q.hi)})` : ""); })]);
   });
   hit.addEventListener("pointerleave", () => { hair.setAttribute("visibility", "hidden"); untip(); });
-  const legend = series.length > 1 ? el("div", {class: "legend"}, series.map(s => el("span", {}, el("i", {style: `background:${s.color}`}), s.name))) : "";
+  const legend = series.length > 1 ? el("div", {class: "legend"}, series.map(s => el("span", {}, swatch(s, 16), s.name))) : "";
   return el("div", {}, legend, svg);
 }
 const COLORS = ["var(--s1)", "var(--s2)", "var(--s3)"];
@@ -426,15 +430,19 @@ function pageStage2() {
   const nIn = uniq(rows.map(r => (pv(r.variant) || {}).input).filter(x => x != null))[0];
   const modes = [{name: "fed at crop size", color: COLORS[0], has: p => p.input == null},
     ...(nIn ? [{name: `resized to ${nIn} px`, color: COLORS[1], has: p => p.input === nIn || (p.input == null && p.px === nIn)}] : [])];
+  const g1r = ((M.gate1 || {}).chosen || {}).readout;
+  const RL = {cls: "CLS", central: "central"};
+  const rds = uniq(rows.map(r => r.readout)).sort((a, b) => (b === g1r) - (a === g1r) || a.localeCompare(b));   // Gate-1 readout first
   const pt = r => ({x: pv(r.variant).px, y: value(r, state.metric), lo: r.ci_lo != null && state.metric === "macro_f1_present" ? r.ci_lo : null, hi: state.metric === "macro_f1_present" ? r.ci_hi : null});
   const charts = tasks.map(t => { const rt = rows.filter(r => r.task === t && pv(r.variant));
-    return el("div", {}, el("h3", {}, taskLabel(t)), lineChart(modes.map(m => ({name: m.name, color: m.color, points: rt.filter(r => m.has(pv(r.variant))).map(pt)})),
-      {xLog: 2, xLabel: "crop size (px)", yLabel: MLABEL[state.metric], width: 480})); });
-  const sk = r => `${r.task}|${r.resized ? 1 : 0}|${String(r.crop_px).padStart(5, "0")}`;     // task, as is first, crop size
+    const series = rds.flatMap(rd => modes.map(m => ({name: (rds.length > 1 ? RL[rd] + " · " : "") + m.name, color: m.color, dash: rd !== rds[0],
+      points: rt.filter(r => r.readout === rd && m.has(pv(r.variant))).map(pt)}))).filter(s => s.points.length);
+    return el("div", {}, el("h3", {}, taskLabel(t)), lineChart(series, {xLog: 2, xLabel: "crop size (px)", yLabel: MLABEL[state.metric], width: 480, dodge: 4})); });
+  const sk = r => `${r.task}|${rds.indexOf(r.readout)}|${r.resized ? 1 : 0}|${String(r.crop_px).padStart(5, "0")}`;     // task, readout, as is first, crop size
   const rowsT = rows.map(r => { const p = pv(r.variant) || {}; return {...r, crop_px: p.px, model_px: p.input ?? p.px, resized: p.input != null}; })
     .sort((a, b) => sk(a).localeCompare(sk(b)));
   out.push(el("section", {class: "card"}, el("h2", {}, "2a — crop size (field of view)"),
-    el("p", {class: "sub"}, `Gate-1 model and readout, within-cohort leave-one-donor-out. A crop of F px around each cell at the slide's pixel size, either fed at F px (rounded up to the patch size; position embeddings interpolated to the F/patch grid)${nIn ? ` or resized to the model's ${nIn} px input (native token grid; µm per input px × F/${nIn})` : ""}. Error bars: 95% bootstrap CI over test donors (macro F1 only).`),
+    el("p", {class: "sub"}, `Gate-1 model, ${rds.length > 1 ? `readouts ${rds.map(r => RL[r] || r).join(" (solid lines) and ")} (dashed)` : "Gate-1 readout"}, within-cohort leave-one-donor-out. A crop of F px around each cell at the slide's pixel size, either fed at F px (rounded up to the patch size; position embeddings interpolated to the F/patch grid)${nIn ? ` or resized to the model's ${nIn} px input (native token grid; µm per input px × F/${nIn})` : ""}. Error bars: 95% bootstrap CI over test donors (macro F1 only).`),
     el("div", {class: "grid2"}, charts),
     table([{key: "task", fmt: taskLabel, cls: "l"}, {key: "variant", cls: "l"}, {key: "crop_px", label: "crop px"}, {key: "model_px", label: "model input px"}, {key: "readout", cls: "l"}, {key: state.metric, label: MLABEL[state.metric], fmt: (_, r) => f3(value(r, state.metric))},
       {key: "ci_lo", label: "CI low", fmt: f3}, {key: "ci_hi", label: "CI high", fmt: f3}, {key: "n_folds", label: "folds"}], rowsT, {name: "stage2a", onRow: r => detail({stage: "2a", task: r.task, variant: r.variant, model: r.model, readout: r.readout}, `${r.variant} — ${taskLabel(r.task)}`)})));
@@ -442,7 +450,7 @@ function pageStage2() {
   const st = (D.status || []).filter(s => s.kind === "extract" && (s.stage === "2b" || s.stage === "2a") && s.state === "done");
   const passes = {}; st.filter(s => s.stage === "2b").forEach(s => { (passes[s.key.split("/")[3]] ||= []).push([s.tiles, s.cells]); });
   const cmp = mc.map(r => { const q = pv(r.variant) || {}; const sv = "fov" + String(q.px).padStart(3, "0") + (q.input ? `_in${q.input}` : "");
-    const single = rows.find(x => x.task === r.task && x.variant === sv);
+    const single = rows.find(x => x.task === r.task && x.variant === sv && x.readout === r.readout);
     const p = passes[r.variant] || []; const tiles = p.reduce((a, b) => a + (b[0] || 0), 0), cells = p.reduce((a, b) => a + (b[1] || 0), 0);
     return {task: r.task, variant: r.variant, tile_px: q.px, model_px: q.input ?? q.px, multicell: value(r, state.metric), single_cell: single ? value(single, state.metric) : null,
       forward_per_cell: cells ? tiles / cells : null}; });

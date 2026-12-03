@@ -108,7 +108,9 @@ bench report
 #   stage2.inputs picks how a crop reaches the model (every listed mode runs):
 #     as_is   -> fov{F}: fed at F px (rounded up to the patch), position embeddings interpolated to the F/patch grid
 #     resized -> fov{F}_in{N}: resized to the model's input N (UNI2 224): native token grid, um per input px x F/N
-#   >>> GATE 2 <<<  Overview page, "Gate 2": 224 vs 448. Set in configs/bench.yaml:
+#   stage2.readouts: readouts classified at 2a, every variant (default: the Gate-1 one). Adding one later needs no
+#   re-extraction (the 2a files store cls and central) -- only `bench classify --stage 2a` before you delete them.
+#   >>> GATE 2 <<<  Overview page, "Gate 2": 224 vs 448, from the Gate-1 readout. Set in configs/bench.yaml:
 #       stage2:
 #         multicell: {tile_px: <224|448>}
 bench extract  --stage 2b          # multicell tiles, central readout (mc{T}, and mc{T}_in{N} with resized)

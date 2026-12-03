@@ -253,6 +253,9 @@ class Stage2(_Strict):
     #   resized -- resized to the model's input_px N: variant fov{F}_in{N} / mc{T}_in{N}; native token grid,
     #              um per input px scaled by F/N. F == N is the same file either way.
     inputs: List[Literal["as_is", "resized"]] = Field(default_factory=lambda: ["as_is"])
+    # Readouts classified at 2a, for every variant (the 2a files store all of `readouts`). The Gate-1 readout is always
+    # classified and is the one Gate 2 reads; null = it alone. 2b tiles have no per-cell CLS: central only.
+    readouts: Optional[List[Literal["cls", "central"]]] = None
     multicell: Multicell = Field(default_factory=Multicell)
 
     @field_validator("fov_px")
@@ -267,6 +270,13 @@ class Stage2(_Strict):
     def _inputs(cls, v: List[str]) -> List[str]:
         if not v or len(set(v)) != len(v):
             raise ValueError(f"stage2.inputs: one or both of as_is, resized, no repeats: {v}")
+        return v
+
+    @field_validator("readouts")
+    @classmethod
+    def _readouts(cls, v: Optional[List[str]]) -> Optional[List[str]]:
+        if v is not None and (not v or len(set(v)) != len(v)):
+            raise ValueError(f"stage2.readouts: null, or one or both of cls, central, no repeats: {v}")
         return v
 
 
@@ -343,6 +353,9 @@ class BenchConfig(_Strict):
             raise ValueError(f"gate1.chosen.model {ch.model!r} is not in models")
         if ch.readout is not None and ch.readout not in self.readouts:
             raise ValueError(f"gate1.chosen.readout {ch.readout!r} is not in readouts")
+        extra = sorted(set(self.stage2.readouts or []) - set(self.readouts))
+        if extra:
+            raise ValueError(f"stage2.readouts {extra} are not in readouts (the 2a files would not store them)")
         t = self.stage2.multicell.tile_px
         if t is not None and t not in (224, 448):
             raise ValueError("stage2.multicell.tile_px must be 224 or 448 (or null until Gate 2)")
