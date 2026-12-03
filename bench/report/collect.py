@@ -6,7 +6,8 @@ metric (a within-cohort fold = one held-out donor; a cross-cohort fold = one hel
 with a bootstrap 95% CI over test donors (every metric: ci_{metric}; ci_lo/ci_hi = macro F1 present) and the s.d.
 over folds (sd_{metric}).
 Per fold: train_counts = training cells per class (manifest class counts of the train slides; Stage-3 subsets by
-the subset rule). transfer: within -> cross-cohort and cross -> best single-cohort differences, paired per donor.
+the subset rule). transfer: within -> cross-cohort and cross -> best single-cohort differences, paired per donor and
+scored on the classes both sides share.
 """
 from __future__ import annotations
 
@@ -118,33 +119,82 @@ def train_counts(f: dict, per_slide: Dict[str, Dict[str, int]], min_per_class: i
     return n
 
 
-def _donor_means(fs: List[dict], metric: str, cohort: Optional[str] = None) -> Dict[str, float]:
-    """(cohort, donor) -> mean over that donor's test slides of the per-slide metric."""
-    by: Dict[tuple, List[float]] = defaultdict(list)
+Side = Dict[tuple, tuple]   # (cohort, donor) -> (fold classes, summed test confusion matrix of the donor's slides)
+
+
+def _donor_cms(fs: List[dict], cohort: str) -> Side:
+    """Per test donor of `cohort`: its slides' confusion matrices (rows true, columns predicted; the fold's classes)
+    summed. A donor tested by several folds of one side keeps the first fold's."""
+    out: Side = {}
     for f in fs:
+        cls = tuple(f.get("classes") or [])
+        own: Dict[tuple, np.ndarray] = {}
         for s in f.get("test_slides", []):
-            if s.get(metric) is not None and (cohort is None or s["cohort"] == cohort):
-                by[(s["cohort"], s["donor"])].append(s[metric])
-    return {k: float(np.mean(v)) for k, v in by.items()}
+            if s.get("cohort") == cohort and s.get("confusion_matrix") is not None:
+                k = (s["cohort"], s["donor"])
+                cm = np.asarray(s["confusion_matrix"], dtype=float)
+                own[k] = own[k] + cm if k in own else cm
+        for k, cm in own.items():
+            out.setdefault(k, (cls, cm))
+    return out
 
 
-def _paired(a: Dict[tuple, float], b: Dict[tuple, float]) -> dict:
-    keys = sorted(set(a) & set(b))
-    d = [a[k] - b[k] for k in keys]
+def shared_metrics(cm: np.ndarray, classes, shared) -> Dict[str, Optional[float]]:
+    """Metrics on the cells whose true class is in `shared`, averaged over the shared classes only. A prediction of a
+    class outside `shared` stays an error (a false negative of the true class); same definitions as the trainer's
+    classification_metrics (macro_f1_present / balanced accuracy over the classes with cells)."""
+    idx = [list(classes).index(c) for c in sorted(shared)]
+    rows = cm[idx]
+    tp = rows[np.arange(len(idx)), idx]
+    support = rows.sum(axis=1)
+    fp = rows[:, idx].sum(axis=0) - tp
+    denom = 2 * tp + fp + (support - tp)
+    f1 = np.divide(2 * tp, denom, out=np.zeros_like(tp), where=denom > 0)
+    present = support > 0
+    n = support.sum()
+    if not present.any():
+        return {m: None for m in SCALARS}
+    return {"macro_f1_present": float(f1[present].mean()), "macro_f1": float(f1.mean()),
+            "balanced_accuracy": float((tp[present] / support[present]).mean()), "accuracy": float(tp.sum() / n),
+            "weighted_f1": float((f1 * support).sum() / n)}
+
+
+def _compare(a: Side, b: Side, metric: str) -> Optional[dict]:
+    """Side a - side b on the donors both test, each donor scored on the classes both sides' label spaces contain."""
+    da, db, shared, only_a, only_b = {}, {}, set(), set(), set()
+    for k in sorted(set(a) & set(b)):
+        (ca, ma), (cb, mb) = a[k], b[k]
+        sh = set(ca) & set(cb)
+        if not sh:
+            continue
+        va, vb = shared_metrics(ma, ca, sh)[metric], shared_metrics(mb, cb, sh)[metric]
+        if va is None or vb is None:
+            continue
+        da[k], db[k] = va, vb
+        shared |= sh
+        only_a |= set(ca) - sh
+        only_b |= set(cb) - sh
+    if not da:
+        return None
+    d = [da[k] - db[k] for k in da]
     lo, hi = bootstrap_ci(d)
-    return {"diff": float(np.mean(d)) if d else None, "diff_ci": [lo, hi], "n_donors": len(keys),
-            "a": float(np.mean([a[k] for k in keys])) if keys else None,
-            "b": float(np.mean([b[k] for k in keys])) if keys else None}
+    return {"diff": float(np.mean(d)), "diff_ci": [lo, hi], "n_donors": len(d),
+            "a": float(np.mean(list(da.values()))), "b": float(np.mean(list(db.values()))),
+            "shared": sorted(shared), "only_a": sorted(only_a), "only_b": sorted(only_b)}
 
 
 def transfer(folds: List[dict], metrics=SCALARS) -> List[dict]:
-    """Stage-1 cross-cohort transfer per (metric, model, readout, held-out cohort C), on the same test donors:
+    """Stage-1 cross-cohort transfer per (metric, model, readout, held-out cohort C), on the same test donors and the
+    same classes:
       kind "within_minus_cross": within-cohort (leave-one-donor-out in C) - cross-cohort (trained on the other
         cohorts, tested on C)
-      kind "cross_minus_best_single": cross-cohort - the best single training cohort T for C (single:T tested on C;
-        best = highest mean over C's donors, picked on test)
-    Values: per donor, mean of its slides' per-slide metric (the label spaces differ: within = the classes of the
-    fold's train donors, cross = the classes shared by train and test cohorts); mean and bootstrap CI over donors."""
+      kind "cross_minus_best_single": cross-cohort - the best single training cohort T for C (single:T tested on C).
+        Each T is compared with cross on the classes the two share; best = the T with the lowest cross - T (picked on
+        test). Not the T with the highest score: scores over different class sets are not comparable, and a T sharing
+        few classes scores high. others: cross - T for every T.
+    Per donor: its slides' confusion matrices summed, restricted to the cells whose true class is in both sides' label
+    spaces and scored over those classes (shared_metrics). Mean and bootstrap CI of the difference over donors.
+    shared / only_a / only_b: the classes kept, and those only one side has (dropped), over the donors."""
     g: Dict[tuple, List[dict]] = defaultdict(list)
     for f in folds:
         if f["stage"] == "1" and f.get("variant") == "native" and f.get("frac") is None:
@@ -154,25 +204,27 @@ def transfer(folds: List[dict], metrics=SCALARS) -> List[dict]:
         if scheme != "cross_loco":
             continue
         within, single = g.get(("within", m, r), []), g.get(("single_cohort", m, r), [])
-        held = sorted({c for f in fs for c in (f["fold"].get("test_cohorts") or [])})
-        for metric in metrics:
-            for c in held:
-                cross = _donor_means([f for f in fs if c in (f["fold"].get("test_cohorts") or [])], metric, c)
-                w = _donor_means([f for f in within if f["task"] == f"within:{c}"], metric, c)
-                if w:
-                    out.append({"kind": "within_minus_cross", "metric": metric, "model": m, "readout": r, "cohort": c,
-                                **_paired(w, cross)})
-                cands = {}
-                for f in single:
-                    t = f["task"].split(":", 1)[1]
-                    if t != c:
-                        d = _donor_means([f], metric, c)
-                        if d:
-                            cands[t] = d
-                if cands:
-                    best = max(cands, key=lambda t: np.mean(list(cands[t].values())))
-                    out.append({"kind": "cross_minus_best_single", "metric": metric, "model": m, "readout": r,
-                                "cohort": c, "best_single": best, **_paired(cross, cands[best])})
+        held = sorted({c for f in fs for c in ((f.get("fold") or {}).get("test_cohorts") or [])})
+        for c in held:
+            cross = _donor_cms([f for f in fs if c in ((f.get("fold") or {}).get("test_cohorts") or [])], c)
+            w = _donor_cms([f for f in within if f["task"] == f"within:{c}"], c)
+            cands = {}
+            for f in single:
+                t = f["task"].split(":", 1)[1]
+                if t != c:
+                    d = _donor_cms([f], c)
+                    if d:
+                        cands[t] = d
+            for metric in metrics:
+                base = {"metric": metric, "model": m, "readout": r, "cohort": c}
+                x = _compare(w, cross, metric) if w else None
+                if x:
+                    out.append({"kind": "within_minus_cross", **base, **x})
+                ys = {t: y for t, d in cands.items() for y in [_compare(cross, d, metric)] if y}
+                if ys:
+                    t = min(ys, key=lambda t: ys[t]["diff"])
+                    out.append({"kind": "cross_minus_best_single", **base, "best_single": t, **ys[t],
+                                "others": {u: ys[u]["diff"] for u in sorted(ys)}})
     return out
 
 

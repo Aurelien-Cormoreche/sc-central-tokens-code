@@ -1,12 +1,17 @@
-"""Report: cross-cohort transfer (paired per donor), training cells per class, CI and s.d. of every metric."""
+"""Report: cross-cohort transfer (paired per donor, shared classes), training cells per class, CI and s.d. of every
+metric."""
+import numpy as np
 import pytest
 
 from bench.probe.metrics import SCALARS
-from bench.report.collect import summarize_classify, train_counts, transfer
+from bench.report.collect import shared_metrics, summarize_classify, train_counts, transfer
 
 
-def _slide(cohort, donor, v, k=0):
-    return {"slide": f"{cohort}_{donor}_{k}", "cohort": cohort, "donor": donor, **{m: v for m in SCALARS}}
+def _slide(cohort, donor, v, k=0, cm=None):
+    r = {"slide": f"{cohort}_{donor}_{k}", "cohort": cohort, "donor": donor, **{m: v for m in SCALARS}}
+    if cm is not None:
+        r["confusion_matrix"] = cm
+    return r
 
 
 def _fold(scheme, task, slides, readout="central", train=(), test_cohorts=None, frac=None, classes=("X", "Y")):
@@ -18,37 +23,60 @@ def _fold(scheme, task, slides, readout="central", train=(), test_cohorts=None, 
             "test_slide_mean": {m: v for m in SCALARS}}
 
 
+# confusion matrices: rows true, columns predicted, in the fold's class order
+W_A1 = [[8, 1, 1], [2, 8, 0], [1, 0, 9]]        # within, classes X Y Z
+X_A1 = [[7, 3], [3, 7]]                          # cross, classes X Y
+X_A2 = [[5, 5], [5, 5]]
+
+
 def _folds():
-    f = []
-    # within A: one fold per donor (a1 0.8, a2 0.6 with two slides 0.5 / 0.7)
-    f.append(_fold("within", "within:A", [_slide("A", "a1", 0.8)]))
-    f.append(_fold("within", "within:A", [_slide("A", "a2", 0.5, 0), _slide("A", "a2", 0.7, 1)]))
-    # cross: held-out A (a1 0.7, a2 0.4); held-out B
-    f.append(_fold("cross_loco", "cross:A", [_slide("A", "a1", 0.7), _slide("A", "a2", 0.4)], test_cohorts=["A"]))
-    f.append(_fold("cross_loco", "cross:B", [_slide("B", "b1", 0.5)], test_cohorts=["B"]))
-    # single: trained on B (A donors 0.6 / 0.3), on C (A donors 0.65 / 0.45: best), on A (B donor 0.2)
-    f.append(_fold("single_cohort", "single:B", [_slide("A", "a1", 0.6), _slide("A", "a2", 0.3)]))
-    f.append(_fold("single_cohort", "single:C", [_slide("A", "a1", 0.65), _slide("A", "a2", 0.45), _slide("B", "b1", 0.3)]))
-    f.append(_fold("single_cohort", "single:A", [_slide("B", "b1", 0.2)]))
-    return f
+    return [
+        # within A: a1 (label space X Y Z), a2 (X Y; two slides summed: [[10, 0], [0, 10]])
+        _fold("within", "within:A", [_slide("A", "a1", 0.9, cm=W_A1)], classes=("X", "Y", "Z")),
+        _fold("within", "within:A", [_slide("A", "a2", 1.0, 0, cm=[[6, 0], [0, 4]]), _slide("A", "a2", 1.0, 1, cm=[[4, 0], [0, 6]])]),
+        # cross, held-out A (X Y)
+        _fold("cross_loco", "cross:A", [_slide("A", "a1", 0.7, cm=X_A1), _slide("A", "a2", 0.5, cm=X_A2)], test_cohorts=["A"]),
+        # single: B (X Y) and C (X only) tested on A
+        _fold("single_cohort", "single:B", [_slide("A", "a1", 0.9, cm=[[9, 1], [1, 9]]), _slide("A", "a2", 0.9, cm=[[9, 1], [1, 9]])]),
+        _fold("single_cohort", "single:C", [_slide("A", "a1", 1.0, cm=[[10]]), _slide("A", "a2", 1.0, cm=[[10]])], classes=("X",)),
+    ]
 
 
-def test_within_minus_cross_is_paired_per_donor():
+def test_shared_metrics_keep_the_shared_cells_and_classes():
+    m = shared_metrics(np.asarray(W_A1, float), ["X", "Y", "Z"], {"X", "Y"})
+    # true Z rows dropped; X predicted as Z stays a miss of X. X: tp 8, fn 2, fp 2 -> 0.8; Y: tp 8, fn 2, fp 1 -> 16/19
+    assert m["macro_f1_present"] == pytest.approx((0.8 + 16 / 19) / 2)
+    assert m["accuracy"] == pytest.approx(16 / 20) and m["balanced_accuracy"] == pytest.approx(0.8)
+    # all classes shared: the trainer's definitions (sklearn on the cells the matrix stands for)
+    sk = pytest.importorskip("sklearn.metrics")
+    y = np.repeat([0, 0, 0, 1, 1, 1, 2, 2, 2], np.ravel(W_A1))
+    p = np.repeat([0, 1, 2, 0, 1, 2, 0, 1, 2], np.ravel(W_A1))
+    full = shared_metrics(np.asarray(W_A1, float), ["X", "Y", "Z"], {"X", "Y", "Z"})
+    assert full["macro_f1_present"] == pytest.approx(sk.f1_score(y, p, average="macro"))
+    assert full["weighted_f1"] == pytest.approx(sk.f1_score(y, p, average="weighted"))
+    assert full["balanced_accuracy"] == pytest.approx(sk.balanced_accuracy_score(y, p))
+    assert full["accuracy"] == pytest.approx(sk.accuracy_score(y, p))
+
+
+def test_within_minus_cross_on_shared_classes():
     rows = [r for r in transfer(_folds(), metrics=["macro_f1_present"]) if r["kind"] == "within_minus_cross"]
-    assert len(rows) == 1                                     # B has no within-cohort result
+    assert len(rows) == 1
     r = rows[0]
-    # donors: a1 0.8 - 0.7, a2 mean(0.5, 0.7) - 0.4
-    assert r["cohort"] == "A" and r["n_donors"] == 2
-    assert r["diff"] == pytest.approx(((0.8 - 0.7) + (0.6 - 0.4)) / 2)
-    assert r["a"] == pytest.approx(0.7) and r["b"] == pytest.approx(0.55)
-    assert r["diff_ci"][0] <= r["diff"] <= r["diff_ci"][1]
+    w1, x1 = (0.8 + 16 / 19) / 2, 0.7         # a1 on X Y (Z dropped from within)
+    w2, x2 = 1.0, 0.5                          # a2: the two within slides summed
+    assert r["n_donors"] == 2 and r["shared"] == ["X", "Y"] and r["only_a"] == ["Z"] and r["only_b"] == []
+    assert r["diff"] == pytest.approx(((w1 - x1) + (w2 - x2)) / 2)
+    assert r["a"] == pytest.approx((w1 + w2) / 2) and r["b"] == pytest.approx((x1 + x2) / 2)
 
 
-def test_cross_minus_best_single_picks_the_best_training_cohort():
-    rows = {r["cohort"]: r for r in transfer(_folds(), metrics=["macro_f1_present"]) if r["kind"] == "cross_minus_best_single"}
-    assert rows["A"]["best_single"] == "C"                  # mean 0.55 vs B 0.45; A itself is never a candidate
-    assert rows["A"]["diff"] == pytest.approx(((0.7 - 0.65) + (0.4 - 0.45)) / 2)
-    assert rows["B"]["best_single"] == "C" and rows["B"]["diff"] == pytest.approx(0.5 - 0.3)
+def test_best_single_is_the_strongest_paired_competitor():
+    rows = [r for r in transfer(_folds(), metrics=["macro_f1_present"]) if r["kind"] == "cross_minus_best_single"]
+    r = rows[0]
+    # vs B on X Y: cross (0.7, 0.5) - B (0.9, 0.9) = -0.3
+    # vs C on X only: cross a1 X: tp 7, fn 3, no fp from shared rows -> 14/17; a2: 10/15; C = 1.0 -> about -0.25
+    d_c = ((14 / 17 - 1) + (10 / 15 - 1)) / 2
+    assert r["others"]["B"] == pytest.approx(-0.3) and r["others"]["C"] == pytest.approx(d_c)
+    assert r["best_single"] == "B" and r["diff"] == pytest.approx(-0.3)   # C scores higher (1.0) but shares one class
 
 
 def test_train_counts():
@@ -60,8 +88,8 @@ def test_train_counts():
 
 
 def test_summary_has_ci_and_sd_for_every_metric():
-    rows = summarize_classify([f for f in _folds() if f["scheme"] == "within"])
-    r = rows[0]
+    fs = [_fold("within", "within:A", [_slide("A", "a1", 0.8)]), _fold("within", "within:A", [_slide("A", "a2", 0.6)])]
+    r = summarize_classify(fs)[0]
     for m in SCALARS:
         assert len(r[f"ci_{m}"]) == 2 and r[f"sd_{m}"] == pytest.approx(0.1414, abs=1e-3)   # folds 0.8, 0.6
     assert r["ci_lo"] == r["ci_macro_f1_present"][0]

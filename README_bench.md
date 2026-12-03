@@ -216,9 +216,11 @@ hardware and model revisions.
   - Site, Stage 1: every heatmap cell shows the mean over folds and the 95 % CI over test donors; a table under
     it adds the s.d. over folds. Clicking a result also plots, per cell type, its training cells (manifest
     counts over the fold's training slides, mean over folds) against its test F1.
-  - Site, cross-cohort transfer (same test donors on both sides, per donor = mean of its slides' metric, CI over
-    donors): within − cross_loco per held-out cohort, and cross_loco − the best single training cohort for it
-    (single_cohort, best picked on test). The label spaces of the two sides differ.
+  - Site, cross-cohort transfer, per held-out cohort: within − cross_loco, and cross_loco − the best single training
+    cohort (single_cohort). Shared classes only: both sides are scored on the same donors and cells (true class in
+    both label spaces), over those classes; per donor = its slides' confusion matrices summed; CI over donors. Best
+    single = the cohort with the lowest cross − single on its shared classes (picked on test), not the highest
+    score (scores over different class sets are not comparable).
 - **Gene expression.** DeepSpot DeepCell, with the template's fixed hyperparameters and early stopping on the
   val donor; the best epoch is restored.
   - Training uses the 300 HVGs of the training donors.

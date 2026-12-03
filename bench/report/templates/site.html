@@ -506,16 +506,22 @@ function transferSection() {
     {name: kind});
   const fold = (label, t) => el("details", {}, el("summary", {}, label), t);
   const ml = MLABEL[met] || met;
+  const cl = v => (v || []).join(", ") || "–";
+  const classCols = (na, nb) => [["shared", "classes compared"], ["only_a", `dropped (${na} only)`], ["only_b", `dropped (${nb} only)`]]
+    .map(([key, label]) => ({key, label, fmt: cl, csv: r => cl(r[key]), cls: "l"}));
+  const sgn = v => v == null ? "–" : (v > 0 ? "+" : "") + f3(v);
+  const others = r => Object.entries(r.others || {}).sort((a, b) => a[1] - b[1]).map(([t, d]) => `${t} ${sgn(d)}`).join(" · ");
   return el("section", {class: "card"}, el("h2", {}, "Cross-cohort transfer"),
-    el("p", {class: "sub"}, `Same test donors on both sides: per donor, the mean of its slides' ${ml}; dot = mean over the held-out cohort's donors, bar = 95% bootstrap CI over donors. The label spaces differ (within: the classes of the fold's training donors; cross: the classes shared by training and test cohorts).`),
+    el("p", {class: "sub"}, `Shared classes only: both sides are scored on the same test donors, the same cells and the same classes — the cells whose true class is in both sides' label spaces, ${ml} over those classes (a cell predicted as a class the other side lacks stays an error). Per donor: its slides' confusion matrices summed. Dot = mean over the held-out cohort's donors, bar = 95% bootstrap CI over donors. The values differ from the heatmap, which scores each side on its own classes.`),
     el("h3", {}, "Loss from within-cohort to cross-cohort (within − cross; > 0 = cross-cohort loses)"),
-    panel("within_minus_cross", `within − cross, ${ml}`, r => `within ${f3(r.a)} · cross ${f3(r.b)} · ${r.n_donors} donors`),
-    fold("table: within, cross and the difference per model", tbl("within_minus_cross", [{key: "a", label: "within", fmt: f3}, {key: "b", label: "cross", fmt: f3}])),
+    panel("within_minus_cross", `within − cross, ${ml}`, r => `within ${f3(r.a)} · cross ${f3(r.b)} · ${r.n_donors} donors · classes: ${cl(r.shared)}${r.only_a.length ? ` · dropped (within only): ${cl(r.only_a)}` : ""}${r.only_b.length ? ` · dropped (cross only): ${cl(r.only_b)}` : ""}`),
+    fold("table: within, cross and the difference per model", tbl("within_minus_cross", [{key: "a", label: "within", fmt: f3}, {key: "b", label: "cross", fmt: f3}, ...classCols("within", "cross")])),
     el("h3", {}, "Cross-cohort vs the best single training cohort (cross − best single; > 0 = pooling the other cohorts helps)"),
-    el("p", {class: "sub"}, "Best single = the training cohort of the single-cohort scheme with the highest mean on the held-out cohort's donors (picked on test, so the comparison favours it)."),
-    panel("cross_minus_best_single", `cross − best single, ${ml}`, r => `cross ${f3(r.a)} · best single (${r.best_single}) ${f3(r.b)} · ${r.n_donors} donors`),
+    el("p", {class: "sub"}, "Each single training cohort is compared with cross on the classes the two share; best single = the cohort with the lowest cross − single, i.e. the strongest competitor (picked on test, so the comparison favours it). Not the highest score: scores over different class sets are not comparable. The table lists every cohort's difference."),
+    panel("cross_minus_best_single", `cross − best single, ${ml}`, r => `cross ${f3(r.a)} · best single (${r.best_single}) ${f3(r.b)} · ${r.n_donors} donors · classes: ${cl(r.shared)} · all: ${others(r)}`),
     fold("table: cross, the best single training cohort and the difference per model",
-      tbl("cross_minus_best_single", [{key: "a", label: "cross", fmt: f3}, {key: "best_single", label: "best single", cls: "l"}, {key: "b", label: "best single score", fmt: f3}])));
+      tbl("cross_minus_best_single", [{key: "a", label: "cross", fmt: f3}, {key: "best_single", label: "best single", cls: "l"}, {key: "b", label: "best single score", fmt: f3},
+        {key: "others", label: "cross − each single cohort", fmt: (v, r) => others(r), csv: others, cls: "l"}, ...classCols("cross", "single")])));
 }
 function boxes(rows) {
   const W = 640, rowH = 26, L = 150, R = 16, H = rows.length * rowH + 30;
