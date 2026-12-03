@@ -179,11 +179,17 @@ def cmd_nuclei(cfg: BenchConfig, args) -> int:
     if args.qc:
         rows = nuclei.qc_table(cfg, slides)
         cols = ["slide", "state", "cells", "matched_frac", "fit_um_per_px", "slide_um_per_px", "rotation_deg",
-                "median_offset_um", "p95_offset_um"]
+                "median_offset_um", "p95_offset_um", "detail"]
         print("  ".join(cols))
         for r in rows:
             print("  ".join(str(r.get(c, "")) for c in cols))
-        return 0 if all(r["state"] == "ok" for r in rows) else 1
+        bad = [r for r in rows if not str(r["state"]).startswith("ok")]
+        if bad:
+            from collections import Counter
+            kinds = Counter(r["detail"].split(":")[0] if r["detail"].startswith(("job", "no result", "out of date")) else
+                            "source not found" if "no nucleus boundaries" in r["detail"] else r["detail"][:80] for r in bad)
+            print(f"\n{len(rows) - len(bad)}/{len(rows)} slides ok; not ok: " + "; ".join(f"{n} {k}" for k, n in kinds.items()))
+        return 0 if not bad else 1
     jobs = nuclei.plan_jobs(cfg, slides, load_inspect(cfg))
     res = {"unit": "CPU", "partition": cfg.slurm.cpu_partition, "gres": "", "cpus": cfg.slurm.cpus,
            "mem_gb": cfg.slurm.cpu_mem_gb}

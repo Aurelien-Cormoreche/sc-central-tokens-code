@@ -308,6 +308,23 @@ def run_nuclei_bin(cfg: BenchConfig, jobs: List[dict], device: str = "cpu") -> i
     return failed
 
 
+def why_missing(cfg: BenchConfig, slide: str, state: str = "missing") -> str:
+    """Why a slide has no current polygons: its job's last state, else (no file) whether its source file is found."""
+    from bench.jobs import get_status
+    st = get_status(cfg, {"kind": "nuclei", "key": f"nuclei/{slide}"}) or {}
+    if st.get("state") == "failed":
+        return "job failed: " + ((st.get("error") or "?").strip().splitlines() or ["?"])[0][:300]
+    if st.get("state") == "running":
+        return f"job started (SLURM {st.get('slurm_job') or '?'}), no result: running, or killed (bench status --stage 2 -v)"
+    if state != "missing":
+        return f"out of date ({state}): `bench nuclei` redoes it"
+    try:
+        src = source_path(cfg, slide)
+    except (SystemExit, FileNotFoundError) as e:
+        return str(e)
+    return f"no result yet: queued, or `bench nuclei` not submitted (source found: {src})"
+
+
 def qc_table(cfg: BenchConfig, slides) -> List[dict]:
     from bench.registry import stage2_slides
     from bench.utils import read_json
@@ -315,5 +332,6 @@ def qc_table(cfg: BenchConfig, slides) -> List[dict]:
     for s in stage2_slides(cfg, slides):
         q = read_json(nuclei_path(cfg, s.slide).with_suffix(".json"))
         ok, why = is_current(cfg, s.slide)
-        out.append({"slide": s.slide, "state": "ok" if ok else why, **(q or {})})
+        out.append({"slide": s.slide, "state": "ok" if ok else why, **(q or {}),
+                    "detail": "" if ok else why_missing(cfg, s.slide, why)})
     return out

@@ -109,3 +109,24 @@ def test_encoder_pools_the_weighted_tokens():
     assert torch.allclose(out["nucleus"][0], t[0, [0, 15]].mean(0))
     assert torch.allclose(out["nucleus"][1], out["central"][1])     # no nucleus tokens -> the central 2x2
     assert enc.dims["nucleus"] == enc.dims["central"] == 3
+
+
+def test_why_missing_reports_the_cause(tmp_path):
+    import json
+    from types import SimpleNamespace
+    from bench.data.nuclei import why_missing
+    raw = tmp_path / "xenium"
+    (raw / "S2_out").mkdir(parents=True)
+    (raw / "S2_out" / "nucleus_boundaries.parquet").write_bytes(b"")
+    cfg = SimpleNamespace(root=tmp_path / "bench", paths=SimpleNamespace(optional=lambda k: raw),
+                          nuclei=SimpleNamespace(sources=["{slide}_out/nucleus_boundaries.parquet"]))
+    assert "no nucleus boundaries" in why_missing(cfg, "S1") and "S1_out" in why_missing(cfg, "S1")
+    assert why_missing(cfg, "S2").startswith("no result yet") and "S2_out" in why_missing(cfg, "S2")
+    assert why_missing(cfg, "S2", "manifest changed").startswith("out of date (manifest changed)")
+    st = cfg.root / "status" / "nuclei"
+    st.mkdir(parents=True)
+    from bench.jobs import status_path
+    status_path(cfg, {"kind": "nuclei", "key": "nuclei/S2"}).write_text(json.dumps({"state": "failed", "error": "KeyError: 'vertex_x'\ntrace"}))
+    assert why_missing(cfg, "S2") == "job failed: KeyError: 'vertex_x'"
+    cfg.paths = SimpleNamespace(optional=lambda k: None)
+    assert "XENIUM_OUTPUT_ROOT" in why_missing(cfg, "S1")
