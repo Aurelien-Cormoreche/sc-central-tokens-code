@@ -128,7 +128,10 @@ stage2:
   # readouts classified at 2a for every variant (no re-extraction: the 2a files store both). Gate 2 reads the
   # Gate-1 readout (always classified); 2b is central only.
   readouts: [cls, central]
-  multicell: {tile_px: null, central_frac: 0.5}   # Gate 2: set tile_px (224 or 448) from the 2a results
+  # Gate 2 (2026-12-03): 448. Central readout, the 448 crop resized to 224 vs the 224 crop: +0.005 test (CI -0.007..+0.013,
+  # 23/32 folds; SPLIT fold L1 -0.13: its tumour read as Epithelial, a lung-only class), +0.014 val (32/32 folds).
+  # 2b then runs mc448 (fed at 448) and mc448_in224 (resized), matching the best single-cell variant fov448_in224.
+  multicell: {tile_px: 448, central_frac: 0.5}
 
 stage3:
   fractions: [0.005, 0.01, 0.05, 1.0]

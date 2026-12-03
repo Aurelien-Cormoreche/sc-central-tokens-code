@@ -22,7 +22,8 @@ from torch.utils.data import DataLoader, Dataset
 
 from bench.config import BenchConfig
 from bench.data.reader import ReadError, WSIReader
-from bench.data.regions import crop_origins, emission_order, plan_regions, read_crops
+from bench.data.regions import crop_origins, emission_order, plan_regions, read_crops, read_tile, valid_box
+from bench.data.remap import remap_for
 from bench.extract import planner
 from bench.extract.store import H5Writer
 from bench.models.encoders import Encoder, build_encoder
@@ -67,6 +68,30 @@ class _Regions(Dataset):
                                self.crops[i][1], self.n_px, arr, ReadError)
             LOG.warning("region (%d,%d,%d,%d): every crop read (%d partial reads failed)", x0, y0, w, h, n_bad)
         return i, torch.from_numpy(np.ascontiguousarray(arr))
+
+
+class _Tiles(Dataset):
+    """One item = one multicell tile (t x t extraction px at an origin): white beyond the image, outside `valid`
+    (the slide's regions box, above a remap copy) and where the slide cannot be read (bench.data.regions.read_tile).
+    Yields (index, tile, pixels left white because unreadable)."""
+
+    def __init__(self, wsi_path: str, scale: float, origins: List[tuple], t: int, valid: tuple):
+        self.wsi_path, self.scale, self.origins, self.t, self.valid = wsi_path, scale, origins, t, valid
+        self._reader: Optional[WSIReader] = None
+
+    def __len__(self) -> int:
+        return len(self.origins)
+
+    def __getitem__(self, i: int):
+        if self._reader is None:
+            self._reader = WSIReader(self.wsi_path, self.scale)
+        rd = self._reader
+        x0, y0 = self.origins[i]
+        arr, bad = read_tile(lambda x, y, w, h: rd.read_ext(x, y, w, h, pad_value=255, allow_outside=True),
+                             x0, y0, self.t, self.valid, ReadError)
+        if bad:
+            LOG.warning("tile (%d,%d,%d) of %s: %d px unreadable, left white", x0, y0, self.t, self.wsi_path, bad)
+        return i, torch.from_numpy(arr), bad
 
 
 def _loader(ds: Dataset, cfg: BenchConfig, cuda: bool) -> DataLoader:
@@ -269,8 +294,15 @@ def extract_multicell_slide(cfg: BenchConfig, enc: Encoder, job: dict, row: dict
     bt = max(1, int(m.batch_size * min(16.0, (m.input_px / enc.input_px) ** 2)))
     if t_px > enc.input_px:
         bt = max(1, min(bt, int(bt * (enc.input_px / t_px) ** 2 * 4)))
+    # a tile reaches up to (t_px + s_px) / 2 px from its cells, past the margin the manifest keeps clear around each
+    # cell: pixels beyond the image, the slide's regions box or a remap copy are white, as are unreadable parts
+    valid = valid_box(float(row["scale"]), cfg.regions.get(job["slide"]), remap_for(cfg, job["slide"]))
+    vx0, vy0 = valid[0], valid[1]
+    vx1, vy1 = min(valid[2], int(row["ext_width"])), min(valid[3], int(row["ext_height"]))
+    padded = sum(1 for x, y in tiles if x < vx0 or y < vy0 or x + t_px > vx1 or y + t_px > vy1)
+    unreadable = [0, 0]                       # tiles, pixels
     try:
-        ds = _Regions(row["wsi_path"], float(row["scale"]), [(x, y, t_px, t_px) for x, y in tiles], pad_outside=True)
+        ds = _Tiles(row["wsi_path"], float(row["scale"]), tiles, t_px, valid)
         buf, buf_ids, written = [], [], 0
 
         def run(force: bool):
@@ -285,7 +317,10 @@ def extract_multicell_slide(cfg: BenchConfig, enc: Encoder, job: dict, row: dict
                 written += z - a
             buf, buf_ids = [], []
 
-        for i, tile in _loader(ds, cfg, cuda):
+        for i, tile, bad in _loader(ds, cfg, cuda):
+            if bad:
+                unreadable[0] += 1
+                unreadable[1] += int(bad)
             buf.append(tile.to(enc.device, non_blocking=True))
             buf_ids.append(i)
             run(False)
@@ -293,7 +328,9 @@ def extract_multicell_slide(cfg: BenchConfig, enc: Encoder, job: dict, row: dict
         wt.close()
         secs = time.time() - t0
         attrs = _attrs(cfg, enc, job, row, mhash, secs, len(df))
-        attrs.update(tile_px=t_px, central_px=s_px, n_tiles=len(tiles), forward_passes=len(tiles))
+        attrs.update(tile_px=t_px, central_px=s_px, n_tiles=len(tiles), forward_passes=len(tiles),
+                     tiles_padded=padded, tiles_unreadable=unreadable[0], unreadable_px=unreadable[1],
+                     tile_fill="white beyond the image, the regions box and a remap copy, and where unreadable")
         writer.finalize(attrs)
     except BaseException:
         try:
@@ -302,8 +339,12 @@ def extract_multicell_slide(cfg: BenchConfig, enc: Encoder, job: dict, row: dict
             pass
         writer.abort()
         raise
+    if unreadable[0]:
+        LOG.warning("%s: %d of %d tiles had unreadable parts (%d px left white)", job["key"], unreadable[0], len(tiles),
+                    unreadable[1])
     return {"cells": len(df), "tiles": len(tiles), "seconds": round(secs, 1),
-            "cells_per_s": round(len(df) / max(secs, 1e-9), 1)}
+            "cells_per_s": round(len(df) / max(secs, 1e-9), 1), "tiles_padded": padded,
+            "tiles_unreadable": unreadable[0]}
 
 
 # ── bin runner ──

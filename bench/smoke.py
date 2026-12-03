@@ -537,6 +537,20 @@ def run_synthetic(out: Optional[str] = None, keep: bool = False) -> int:
             return 0 if got == want else 1
         _step(results, "stage-2a classified for both readouts (cls, central), 2b central only", check_stage2_readouts)
 
+        def check_tile_fill():
+            import h5py
+            bad = []
+            for p in sorted((g.root / "embeddings" / "stage2b" / "tiny").glob("*/*/embeddings_dataset.h5")):
+                with h5py.File(p, "r") as f:
+                    a = dict(f.attrs)
+                print(f"  {p.parent.parent.name}/{p.parent.name}: {a.get('n_tiles')} tiles, {a.get('tiles_padded')} padded, "
+                      f"{a.get('tiles_unreadable')} with unreadable parts")
+                # the cut (A_s2, y_max) and the remap copy (B_s3): tiles near them are white past the edge
+                if p.parent.name in ("A_s2", SYNTH_REMAP["slide"]) and not a.get("tiles_padded"):
+                    bad.append(p.parent.name)
+            return 1 if bad else 0
+        _step(results, "stage-2b tiles white past the regions box and the remap copy", check_tile_fill)
+
         def check_darkspot_drop():
             from bench.data.manifest import load_cells
             df = load_cells(g, "A_s1")

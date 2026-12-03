@@ -7,6 +7,7 @@ token for an odd one.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import List
 
@@ -74,6 +75,56 @@ def read_crops(read, dx: np.ndarray, dy: np.ndarray, n: int, out: np.ndarray, er
             o = idx[np.argsort(key[idx], kind="stable")]
             stack += [o[: len(o) // 2], o[len(o) // 2:]]
     return failed
+
+
+FAR = 1 << 62                                # an unbounded box side
+
+
+def valid_box(scale: float, region=None, remap=None) -> tuple:
+    """Extraction-px box [x0, x1) x [y0, y1) a multicell tile may show: the slide's `regions` box, and the rows above
+    a `remap` copy. The image edge is not included (the reader pads beyond it). Single-cell crops never need this:
+    the manifest keeps them clear of these edges, but a tile reaches past the cells it embeds."""
+    x0, y0, x1, y1 = 0, 0, FAR, FAR
+    if region is not None:
+        if region.x_min is not None:
+            x0 = max(x0, int(math.ceil(region.x_min * scale)))
+        if region.y_min is not None:
+            y0 = max(y0, int(math.ceil(region.y_min * scale)))
+        if region.x_max is not None:
+            x1 = min(x1, int(math.floor(region.x_max * scale)))
+        if region.y_max is not None:
+            y1 = min(y1, int(math.floor(region.y_max * scale)))
+    if remap is not None:
+        y1 = min(y1, int(math.floor(remap.from_row * scale)))
+    return x0, y0, x1, y1
+
+
+def read_tile(read, x0: int, y0: int, t: int, valid: tuple, error=Exception, min_px: int = 64) -> tuple:
+    """A t x t tile at (x0, y0), white (255) outside `valid` (valid_box) and wherever the slide cannot be read.
+
+    `read(x, y, w, h)` reads an extraction-px box (padding beyond the image). A box that fails (`error`) is split in
+    two along its longer side and each half read the same way, down to min_px: only the unreadable parts (a corrupt
+    tile near the cells; the manifest keeps the cells' own crops clear of them) turn white.
+    Returns (array (t, t, 3) uint8, number of pixels left white because they could not be read)."""
+    out = np.full((t, t, 3), 255, dtype=np.uint8)
+    vx0, vy0, vx1, vy1 = valid
+    bx0, by0, bx1, by1 = max(x0, vx0), max(y0, vy0), min(x0 + t, vx1), min(y0 + t, vy1)
+    stack = [(bx0, by0, bx1, by1)] if bx1 > bx0 and by1 > by0 else []
+    bad = 0
+    while stack:
+        a, b, c, d = stack.pop()
+        try:
+            out[b - y0:d - y0, a - x0:c - x0] = read(a, b, c - a, d - b)
+        except error:
+            if max(c - a, d - b) <= min_px:
+                bad += (c - a) * (d - b)
+            elif c - a >= d - b:
+                m = (a + c) // 2
+                stack += [(a, b, m, d), (m, b, c, d)]
+            else:
+                m = (b + d) // 2
+                stack += [(a, b, c, m), (a, m, c, d)]
+    return out, bad
 
 
 def emission_order(regions: List[Region]) -> np.ndarray:
