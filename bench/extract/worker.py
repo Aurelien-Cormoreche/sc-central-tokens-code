@@ -10,6 +10,7 @@ read in parts around its crops; a crop that cannot be read fails the slide (no p
 """
 from __future__ import annotations
 
+import json
 import queue
 import threading
 import time
@@ -188,7 +189,12 @@ def extract_slide(cfg: BenchConfig, enc: Encoder, job: dict, row: dict, max_cell
     bs = max(1, int(m.batch_size * min(64.0, (m.input_px / enc.input_px) ** 2)))
     if n_px > enc.input_px:                   # big crops resized down: keep the uint8 batch and its float copy small
         bs = max(1, min(bs, int(bs * (enc.input_px / n_px) ** 2 * 4)))
-    writer = H5Writer(job["out"], len(df), dims, _meta_arrays(df, order), cfg.storage.dtype, tag=job["key"].replace("/", "_")[-60:])
+    meta = _meta_arrays(df, order)
+    nuc = None
+    if "nucleus" in dims:                     # tokens overlapping each cell's nucleus polygon (bench.data.nuclei)
+        nuc = _nucleus_lists(cfg, enc, job, df, order, ox, oy, n_px)
+        meta["nucleus_tokens"] = nuc["count"].astype(np.int16)
+    writer = H5Writer(job["out"], len(df), dims, meta, cfg.storage.dtype, tag=job["key"].replace("/", "_")[-60:])
     wt = _Writer(writer)
     try:
         ds = _Regions(row["wsi_path"], float(row["scale"]), [(r.x0, r.y0, r.w, r.h) for r in regions], pad_outside=False,
@@ -203,7 +209,8 @@ def extract_slide(cfg: BenchConfig, enc: Encoder, job: dict, row: dict, max_cell
                 batch = torch.cat(pend) if len(pend) > 1 else pend[0]
                 take, rest = batch[:bs], batch[bs:]
                 pend, n_pend = ([rest] if len(rest) else []), len(rest)
-                out = enc.encode(resize_crops(take, enc.input_px), central="central" in dims)
+                pool = _pool(nuc, written, len(take), enc) if nuc is not None else None
+                out = enc.encode(resize_crops(take, enc.input_px), central="central" in dims, pool=pool)
                 out = {k: v for k, v in out.items() if k in dims}
                 wt.put(written, _to_np(out, cfg.storage.dtype))
                 written += len(take)
@@ -223,7 +230,12 @@ def extract_slide(cfg: BenchConfig, enc: Encoder, job: dict, row: dict, max_cell
         flush(True)
         wt.close()
         secs = time.time() - t0
-        writer.finalize(_attrs(cfg, enc, job, row, mhash, secs, len(df)))
+        attrs = _attrs(cfg, enc, job, row, mhash, secs, len(df))
+        if nuc is not None:
+            attrs.update(readout_nucleus="mean of the tokens overlapping the cell's Xenium nucleus polygon (positive-area "
+                         "overlap); the central 2x2 tokens when it has none (nucleus_tokens = 0)",
+                         nucleus_fallback=int((nuc["count"] == 0).sum()), nucleus_qc=json.dumps(nuc["qc"]))
+        writer.finalize(attrs)
     except BaseException:
         try:
             wt.close()
@@ -233,6 +245,31 @@ def extract_slide(cfg: BenchConfig, enc: Encoder, job: dict, row: dict, max_cell
         raise
     return {"cells": len(df), "seconds": round(secs, 1), "cells_per_s": round(len(df) / max(secs, 1e-9), 1),
             "regions": len(regions)}
+
+
+def _nucleus_lists(cfg: BenchConfig, enc: Encoder, job: dict, df, order: np.ndarray, ox: np.ndarray, oy: np.ndarray,
+                   n_px: int) -> dict:
+    """Per cell, in emission order: the flat token indices pooled for the nucleus readout (bench.data.nuclei)."""
+    from bench.data.nuclei import load_nuclei, token_lists, with_fallback
+    offsets, xy, meta = load_nuclei(cfg, job["slide"])
+    rows = df.index.to_numpy(np.int64)[order]                 # manifest rows: the polygons are stored per row
+    t0 = time.time()
+    ptr, tok = token_lists(offsets, xy, rows, ox[order], oy[order], n_px, enc.input_px, enc.patch, enc.grid)
+    ptr, tok, count = with_fallback(ptr, tok, enc._central.cpu().numpy())
+    lens = np.diff(ptr)
+    LOG.info("%s: nucleus tokens for %d cells in %.1fs (median %d tokens, %d without -> central)", job["slide"], len(rows),
+             time.time() - t0, int(np.median(count)) if len(count) else 0, int((count == 0).sum()))
+    dev = enc.device
+    return {"ptr": ptr, "tok": torch.from_numpy(tok).to(dev), "row": torch.from_numpy(np.repeat(np.arange(len(lens)), lens)).to(dev),
+            "w": torch.from_numpy(np.repeat(1.0 / lens, lens).astype(np.float32)).to(dev), "count": count, "qc": meta.get("qc", {})}
+
+
+def _pool(nuc: dict, start: int, b: int, enc: Encoder) -> torch.Tensor:
+    """(b, g*g) token weights of the cells start .. start+b (emission order): 1/k on each of a cell's k tokens."""
+    a, z = int(nuc["ptr"][start]), int(nuc["ptr"][start + b])
+    w = torch.zeros(b, enc.grid * enc.grid, device=enc.device)
+    w[nuc["row"][a:z] - start, nuc["tok"][a:z]] = nuc["w"][a:z]
+    return w
 
 
 def _num(v) -> float:

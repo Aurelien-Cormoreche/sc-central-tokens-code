@@ -65,6 +65,9 @@ class Paths(_Strict):
     # Optional: {alignment}/{slide}_he_imagealignment.csv, the Xenium<->H&E affines (bench inspect's pixel-size
     # fallback and cross-check).
     alignment: Optional[str] = None
+    # Optional: raw Xenium output per slide (nucleus_boundaries.parquet; layout: nuclei.sources). Needed only for the
+    # stage-2a nucleus readout (`bench nuclei`).
+    xenium_raw: Optional[str] = None
     # Optional CSV (dataset, converted, wsi_filename[, status]) as written by
     # notebooks/check_wsi_openslide.ipynb; without it `bench inspect` scans wsi_raw/wsi_converted.
     wsi_manifest: Optional[str] = None
@@ -244,6 +247,18 @@ class Multicell(_Strict):
     central_frac: float = 0.5          # a cell belongs to the tile whose central window (frac*T) holds it
 
 
+class NucleiCfg(_Strict):
+    """Xenium nucleus polygons for the stage-2a nucleus readout (bench/data/nuclei.py)."""
+    # where a slide's polygons are, relative to paths.xenium_raw; the first that exists is used
+    sources: List[str] = Field(default_factory=lambda: [
+        "{slide}_out/nucleus_boundaries.parquet", "{slide}/nucleus_boundaries.parquet",
+        "{slide}_out/nucleus_boundaries.csv.gz", "{slide}/nucleus_boundaries.csv.gz"])
+    # µm -> slide px is fitted per slide (polygon centroid -> the manifest's cell centre); the slide fails when the
+    # median distance between them stays above this, or when fewer cells than min_matched_frac have a polygon
+    max_median_offset_um: float = 4.0
+    min_matched_frac: float = 0.5
+
+
 class Stage2(_Strict):
     cohorts: List[str] = Field(default_factory=lambda: ["SPLIT", "VANNAN"])
     fov_px: List[int] = Field(default_factory=lambda: [56, 112, 224, 448])
@@ -255,7 +270,12 @@ class Stage2(_Strict):
     inputs: List[Literal["as_is", "resized"]] = Field(default_factory=lambda: ["as_is"])
     # Readouts classified at 2a, for every variant (the 2a files store all of `readouts`). The Gate-1 readout is always
     # classified and is the one Gate 2 reads; null = it alone. 2b tiles have no per-cell CLS: central only.
-    readouts: Optional[List[Literal["cls", "central"]]] = None
+    # nucleus: only for the crop sizes of nucleus_fov_px (below).
+    readouts: Optional[List[Literal["cls", "central", "nucleus"]]] = None
+    # Crop sizes F whose 2a files (every input mode) also store the nucleus readout: the mean of the tokens overlapping
+    # the cell's Xenium nucleus polygon (`bench nuclei` first). F == the model input then gets its own 2a file (with
+    # the nucleus readout) instead of reusing the stage-1 one.
+    nucleus_fov_px: List[int] = Field(default_factory=list)
     multicell: Multicell = Field(default_factory=Multicell)
 
     @field_validator("fov_px")
@@ -276,8 +296,17 @@ class Stage2(_Strict):
     @classmethod
     def _readouts(cls, v: Optional[List[str]]) -> Optional[List[str]]:
         if v is not None and (not v or len(set(v)) != len(v)):
-            raise ValueError(f"stage2.readouts: null, or one or both of cls, central, no repeats: {v}")
+            raise ValueError(f"stage2.readouts: null, or some of cls, central, nucleus, no repeats: {v}")
         return v
+
+    @model_validator(mode="after")
+    def _nucleus(self) -> "Stage2":
+        bad = sorted(set(self.nucleus_fov_px) - set(self.fov_px))
+        if bad:
+            raise ValueError(f"stage2.nucleus_fov_px {bad} are not in stage2.fov_px")
+        if "nucleus" in (self.readouts or []) and not self.nucleus_fov_px:
+            raise ValueError("stage2.readouts has nucleus but stage2.nucleus_fov_px is empty (which crop sizes?)")
+        return self
 
 
 class MlpCfg(_Strict):
@@ -330,6 +359,7 @@ class BenchConfig(_Strict):
     genexp: GenexpCfg = Field(default_factory=GenexpCfg)
     gate1: Gate1 = Field(default_factory=Gate1)
     stage2: Stage2 = Field(default_factory=Stage2)
+    nuclei: NucleiCfg = Field(default_factory=NucleiCfg)
     stage3: Stage3 = Field(default_factory=Stage3)
     smoke: SmokeCfg = Field(default_factory=SmokeCfg)
     # set at load time, not in YAML
@@ -353,7 +383,7 @@ class BenchConfig(_Strict):
             raise ValueError(f"gate1.chosen.model {ch.model!r} is not in models")
         if ch.readout is not None and ch.readout not in self.readouts:
             raise ValueError(f"gate1.chosen.readout {ch.readout!r} is not in readouts")
-        extra = sorted(set(self.stage2.readouts or []) - set(self.readouts))
+        extra = sorted(set(self.stage2.readouts or []) - set(self.readouts) - {"nucleus"})
         if extra:
             raise ValueError(f"stage2.readouts {extra} are not in readouts (the 2a files would not store them)")
         t = self.stage2.multicell.tile_px

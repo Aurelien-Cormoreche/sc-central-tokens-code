@@ -6,6 +6,7 @@ Variants
   stage 2a: fov{F:03d}    -- crops of F px fed at N = F rounded to the patch size (stage2.round_to_patch),
                              labelled cells of stage2.cohorts; N == input_px reuses the stage-1 file
             fov{F:03d}_in{N} -- crops of F px resized to N = the model's input_px (stage2.inputs: resized)
+            F in stage2.nucleus_fov_px: + the nucleus readout, and always an own file (no stage-1 reuse)
   stage 2b: mc{T}         -- multicell tiles of T px (stage2.multicell.tile_px), central readout only
             mc{T}_in{N}   -- the same tiles resized to N = input_px (stage2.inputs: resized)
 Cost = cells / throughput(model, N) + per-slide overhead; throughput from calibration.json
@@ -50,6 +51,7 @@ class Variant(NamedTuple):
     n: int                                  # model input px: the encoder is built at this size
     alias: Optional[Tuple[str, str]]        # (stage, variant) of an existing file to reuse instead
     crop: int                               # px read per crop (2a) or tile (2b); resized to n when they differ
+    nucleus: bool = False                   # 2a: the file also stores the nucleus readout
 
 
 def stage_variants(cfg: BenchConfig, stage: str, model: str) -> List[Variant]:
@@ -61,13 +63,15 @@ def stage_variants(cfg: BenchConfig, stage: str, model: str) -> List[Variant]:
     if stage == "2a":
         for mode in cfg.stage2.inputs:
             for f in cfg.stage2.fov_px:
+                nuc = f in cfg.stage2.nucleus_fov_px
+                reuse = None if nuc else ("1", "native")          # the stage-1 file has no nucleus readout
                 if mode == "as_is":
                     n = round_to_patch(f, m.patch, cfg.stage2.round_to_patch)
-                    v = Variant(f"fov{f:03d}", n, ("1", "native") if n == n0 else None, n)
+                    v = Variant(f"fov{f:03d}", n, reuse if n == n0 else None, n, nuc)
                 elif f == n0:
-                    v = Variant(f"fov{f:03d}", n0, ("1", "native"), n0)
+                    v = Variant(f"fov{f:03d}", n0, reuse, n0, nuc)
                 else:
-                    v = Variant(f"fov{f:03d}_in{n0}", n0, None, f)
+                    v = Variant(f"fov{f:03d}_in{n0}", n0, None, f, nuc)
                 if v.name not in {x.name for x in out}:
                     out.append(v)
         return out
@@ -97,8 +101,10 @@ def cell_set(stage: str) -> str:
     return "extract" if stage == "1" else "classify"
 
 
-def readouts_for(cfg: BenchConfig, stage: str) -> Tuple[str, ...]:
-    return ("central",) if stage == "2b" else tuple(cfg.readouts)
+def readouts_for(cfg: BenchConfig, stage: str, nucleus: bool = False) -> Tuple[str, ...]:
+    if stage == "2b":
+        return ("central",)
+    return tuple(cfg.readouts) + (("nucleus",) if nucleus and stage == "2a" else ())
 
 
 @functools.lru_cache(maxsize=4)
@@ -135,9 +141,11 @@ def plan_jobs(cfg: BenchConfig, stage: str, models: List[str], slides: List[Slid
         slides = stage2_slides(cfg, slides)
     jobs = []
     for model in models:
-        for variant, n, alias, crop in stage_variants(cfg, stage, model):
-            if alias:
+        for v in stage_variants(cfg, stage, model):
+            variant, n, crop = v.name, v.n, v.crop
+            if v.alias:
                 continue  # reuses the stage-1 file (status checks it)
+            readouts = readouts_for(cfg, stage, v.nucleus)
             cps = cells_per_s(cfg, model, n)
             for s in slides:
                 rows, h = expected(cfg, stage, s.slide)
@@ -147,12 +155,12 @@ def plan_jobs(cfg: BenchConfig, stage: str, models: List[str], slides: List[Slid
                 else:
                     est = rows / cps + cfg.extract.slide_overhead_s
                 d_std, d_tok = DIMS.get(model, (1024, 1024))
-                width = d_tok if stage == "2b" else d_std + d_tok
+                width = d_tok if stage == "2b" else d_std + d_tok * (len(readouts) - 1)
                 jobs.append({
                     "kind": "extract", "key": f"extract/{stage}/{model}/{variant}/{s.slide}",
                     "group": f"{model}/{variant}", "stage": stage, "model": model, "variant": variant,
                     "input_px": n, "crop_px": crop, "slide": s.slide, "cohort": s.cohort, "n_cells": rows, "rows": rows, "hash": h,
-                    "readouts": list(readouts_for(cfg, stage)), "multicell": stage == "2b",
+                    "readouts": list(readouts), "multicell": stage == "2b",
                     "est_s": est, "out_gb": rows * width * 2 / 1e9,
                     "out": str(embeddings_path(cfg.root, stage, model, variant, s.slide)),
                 })

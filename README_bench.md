@@ -21,6 +21,8 @@ XENIUM_PROCESSED_OUTPUT_ROOT=/path/to/xenium_processed # {slide}/patch_coordinat
 HF_HOME=/path/to/hf_cache                              # HF cache with the weights in hub/; only read (read-only is fine)
 ALIGNMENT_MATRIX_ROOT=/path/to/alignments              # {slide}_he_imagealignment.csv; pixel size of slides whose file
                                                        #   has none (converted copies, MCCORD) + cross-check of all others
+XENIUM_OUTPUT_ROOT=/path/to/xenium_raw                 # {slide}_out/nucleus_boundaries.parquet: only for the 2a
+                                                       #   nucleus readout (`bench nuclei`; layout: nuclei.sources)
 # optional: BENCH_WSI_MANIFEST=/path/to/wsi_manifest.csv  (dataset, converted, wsi_filename[, status])
 ```
 
@@ -102,14 +104,21 @@ bench report                                       # $BENCH_ROOT/site/index.html
 #   Stage 2 and 3 commands refuse to run until it is set.
 
 # ── 3. Stage 2 (Gate-1 model, SPLIT + VANNAN, within-cohort) ──
-bench extract  --stage 2a          # crops of 56/112/224/448 px; the model's own size reuses Stage 1
+bench nuclei                       # CPU array: Xenium nucleus polygons -> nuclei/{slide}.npz (only with nucleus_fov_px)
+bench nuclei --qc                  # per slide: cells with a polygon, fitted um/px vs the slide's, nucleus-to-centre
+                                   #   offset; check before extracting (a slide fails above nuclei.max_median_offset_um)
+bench extract  --stage 2a          # crops of 56/112/224/448 px; the model's own size reuses Stage 1 (not with nucleus)
 bench classify --stage 2a
 bench report
 #   stage2.inputs picks how a crop reaches the model (every listed mode runs):
 #     as_is   -> fov{F}: fed at F px (rounded up to the patch), position embeddings interpolated to the F/patch grid
 #     resized -> fov{F}_in{N}: resized to the model's input N (UNI2 224): native token grid, um per input px x F/N
-#   stage2.readouts: readouts classified at 2a, every variant (default: the Gate-1 one). Adding one later needs no
-#   re-extraction (the 2a files store cls and central) -- only `bench classify --stage 2a` before you delete them.
+#   stage2.readouts: readouts classified at 2a, every variant (default: the Gate-1 one). Adding cls/central later needs
+#   no re-extraction (the 2a files store both) -- only `bench classify --stage 2a` before you delete them.
+#   stage2.nucleus_fov_px: crop sizes (every input mode) whose 2a files also store `nucleus` = mean of the tokens
+#     overlapping the cell's Xenium nucleus polygon (positive-area overlap; central 2x2 when it has none, h5
+#     nucleus_tokens = 0). Polygons: um -> slide px fitted per slide on the cells (no alignment file). A listed size
+#     equal to the model input gets its own 2a file (the stage-1 one has no nucleus readout).
 #   >>> GATE 2 <<<  Overview page, "Gate 2": 224 vs 448, from the Gate-1 readout. Set in configs/bench.yaml:
 #       stage2:
 #         multicell: {tile_px: <224|448>}
@@ -149,7 +158,7 @@ cross-cohort GenBio needs about 190 GB. Lower `--max-mem-gb` if the partition ca
 
 ```
 manifest/slides_inspect.{parquet,csv}  slides.parquet  cells/{slide}.parquet  class_counts*.json  provenance_*/
-darkspots/{slide}.npz|.png
+darkspots/{slide}.npz|.png   nuclei/{slide}.{npz,json}            # nucleus polygons (extraction px) + QC
 embeddings/stage{1,2a,2b}/{model}/{native|fov056|...|fov448_in224|mc448}/{slide}/embeddings_dataset.h5
 results/{stage}/classify/{scheme}/{model}/{readout}/{variant}/[frac_{f}/seed_{s}/{probe}/]fold_{k}.json + _DONE.json
 results/3/subsets/{scheme}/{fold}/frac_{f}_seed_{s}.npz          # Stage-3 subsets as (slide, manifest row) pairs
@@ -204,6 +213,12 @@ hardware and model revisions.
   - Trials are selected on val. Selection is slide-mean macro F1, cohort-balanced for cross-cohort.
   - Reported metric: test macro F1 over present classes, plus balanced accuracy and others; per slide, per
     donor and per cohort; 95 % bootstrap CIs over test donors.
+  - Site, Stage 1: every heatmap cell shows the mean over folds and the 95 % CI over test donors; a table under
+    it adds the s.d. over folds. Clicking a result also plots, per cell type, its training cells (manifest
+    counts over the fold's training slides, mean over folds) against its test F1.
+  - Site, cross-cohort transfer (same test donors on both sides, per donor = mean of its slides' metric, CI over
+    donors): within − cross_loco per held-out cohort, and cross_loco − the best single training cohort for it
+    (single_cohort, best picked on test). The label spaces of the two sides differ.
 - **Gene expression.** DeepSpot DeepCell, with the template's fixed hyperparameters and early stopping on the
   val donor; the best epoch is restored.
   - Training uses the 300 HVGs of the training donors.

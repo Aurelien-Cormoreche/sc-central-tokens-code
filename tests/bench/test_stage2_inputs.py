@@ -14,13 +14,15 @@ def cfg(tmp_path):
     return load_config(overrides={"paths": p})
 
 
-def _with(cfg, inputs=None, tile=None):
+def _with(cfg, inputs=None, tile=None, nucleus=(), readouts=None):
     d = cfg.dump()
     d.pop("source", None)
     if inputs is not None:
         d["stage2"]["inputs"] = inputs
     if tile is not None:
         d["stage2"]["multicell"]["tile_px"] = tile
+    d["stage2"]["nucleus_fov_px"] = list(nucleus)
+    d["stage2"]["readouts"] = readouts if readouts is not None else (["cls", "central", "nucleus"] if nucleus else None)
     return BenchConfig.model_validate(d)
 
 
@@ -134,6 +136,7 @@ def _readouts(cfg, readouts, chosen=("uni2", "central")):
     d = cfg.dump()
     d.pop("source", None)
     d["stage2"]["readouts"] = readouts
+    d["stage2"]["nucleus_fov_px"] = [448] if "nucleus" in (readouts or []) else []
     d["gate1"]["chosen"] = {"model": chosen[0], "readout": chosen[1]}
     return BenchConfig.model_validate(d)
 
@@ -147,13 +150,14 @@ def test_stage2_readouts_always_include_the_gate1_one_first(cfg):
 
 
 def test_stage2_readouts_validation(cfg):
-    for bad in ([], ["cls", "cls"], ["nucleus"]):
+    for bad in ([], ["cls", "cls"], ["token"]):
         with pytest.raises(ValueError):
             _readouts(cfg, bad)
     d = cfg.dump()
     d.pop("source", None)
     d["readouts"] = ["central"]
     d["gate1"]["chosen"] = {"model": "uni2", "readout": "central"}
+    d["stage2"]["nucleus_fov_px"] = []
     d["stage2"]["readouts"] = ["cls", "central"]                                    # the 2a files would lack cls
     with pytest.raises(ValueError, match="not in readouts"):
         BenchConfig.model_validate(d)
@@ -180,3 +184,35 @@ def test_gate2_reads_the_gate1_readout_only(cfg):
              for v, s in (("fov224", 0.40), ("fov448", 0.70))]                      # CLS would pick 448
     g = gate2(c, rows)
     assert g["by_fov"] == {224: pytest.approx(0.55), 448: pytest.approx(0.53)} and g["suggested_tile_px"] == 224
+
+
+# ── nucleus readout (stage2.nucleus_fov_px) ──
+
+def test_nucleus_variants_get_their_own_files(cfg):
+    from bench.extract.planner import readouts_for
+    v = {x.name: x for x in stage_variants(_with(cfg, ["as_is", "resized"], nucleus=[224, 448]), "2a", "uni2")}
+    assert v["fov224"].alias is None and v["fov224"].nucleus                     # not the stage-1 file
+    assert v["fov448"].nucleus and v["fov448_in224"].nucleus
+    assert not v["fov056"].nucleus and not v["fov112_in224"].nucleus
+    assert readouts_for(cfg, "2a", True) == ("cls", "central", "nucleus")
+    assert readouts_for(cfg, "2a", False) == ("cls", "central") and readouts_for(cfg, "2b", True) == ("central",)
+    assert readouts_for(cfg, "1", True) == ("cls", "central")
+    # without nucleus at 224, 224 is still the stage-1 file
+    v = {x.name: x for x in stage_variants(_with(cfg, ["as_is", "resized"], nucleus=[448]), "2a", "uni2")}
+    assert v["fov224"].alias == ("1", "native")
+
+
+def test_nucleus_config_validation(cfg):
+    with pytest.raises(ValueError, match="nucleus_fov_px"):
+        _with(cfg, nucleus=[300])                                                  # not a 2a crop size
+    with pytest.raises(ValueError, match="nucleus_fov_px is empty"):
+        _with(cfg, nucleus=[], readouts=["central", "nucleus"])
+
+
+def test_classify_plans_nucleus_only_where_stored(cfg, monkeypatch):
+    from bench.probe import run
+    monkeypatch.setattr(run, "_make_job", lambda c, stage, scheme, m, r, v, s: (stage, m, r, v))
+    monkeypatch.setattr(run, "stage2_slides", lambda c, s: s)
+    c = _with(cfg, ["as_is", "resized"], nucleus=[224, 448])
+    nuc = sorted(j[3] for j in run.plan_jobs(c, "2a", ["uni2"], []) if j[2] == "nucleus")
+    assert nuc == ["fov224", "fov448", "fov448_in224"]

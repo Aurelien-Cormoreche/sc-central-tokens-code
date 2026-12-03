@@ -91,7 +91,10 @@ class Encoder:
         return torch.autocast(device_type=self.device.type, dtype=_DTYPES[self.precision])
 
     @torch.inference_mode()
-    def encode(self, crops_uint8: torch.Tensor, central: bool = True) -> Dict[str, torch.Tensor]:
+    def encode(self, crops_uint8: torch.Tensor, central: bool = True,
+               pool: Optional[torch.Tensor] = None) -> Dict[str, torch.Tensor]:
+        """cls (+ central) per crop; with `pool` ((B, g*g) token weights, rows summing to 1) also "nucleus" =
+        the weighted mean of the tokens (bench.models.readouts.nucleus_weights), from the same forward pass."""
         x = self.normalize(crops_uint8)
         with self.autocast():
             std, tokens = self.features(x)
@@ -101,6 +104,8 @@ class Encoder:
         out = {"cls": std.float()}
         if central:
             out["central"] = tokens.index_select(1, self._central).float().mean(dim=1)
+        if pool is not None:
+            out["nucleus"] = torch.bmm(pool.float().unsqueeze(1), tokens.float()).squeeze(1)
         return out
 
     @torch.inference_mode()
@@ -116,7 +121,9 @@ class Encoder:
         with torch.inference_mode():
             x = torch.zeros(1, self.input_px, self.input_px, 3, dtype=torch.uint8, device=self.device)
             out = self.encode(x)
-        return {k: int(v.shape[1]) for k, v in out.items()}
+        d = {k: int(v.shape[1]) for k, v in out.items()}
+        d["nucleus"] = d["central"]               # a mean of patch tokens, like central
+        return d
 
 
 # ── timm models ──

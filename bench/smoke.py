@@ -292,6 +292,10 @@ def _pipeline(cfg: BenchConfig, results: list, device: Optional[str], skip: List
                         "result": "PASS", "s": 0})
         g = _with_gates(cfg, sug["model"], sug["readout"], 224)
     if "stage2" not in skip:
+        if g.stage2.nucleus_fov_px:
+            from bench.data import nuclei
+            _step(results, "nuclei", lambda: execute(g, new_plan(g, "nuclei", nuclei.plan_jobs(
+                g, load_slides(g), load_inspect(g)), {"unit": "CPU"}), False, True, device))
         _step(results, "extract 2a", cli.cmd_extract, g, _ns(device=device, stage="2a"))
         _step(results, "extract 2b", cli.cmd_extract, g, _ns(device=device, stage="2b"))
         _step(results, "classify 2", cli.cmd_classify, g, _ns(device=device, stage="2"))
@@ -386,11 +390,34 @@ def _paint(rng, w: int, h: int, cx, cy, types, r: int, dark: Optional[tuple]) ->
 SYNTH_REMAP = {"slide": "B_s3", "from_row": 600, "dy": 500, "dx": 20}
 
 
+# Xenium µm of the synthetic slides: µm = R(0.4 deg) (px * mpp) + (13, -7); `bench nuclei` must recover mpp
+SYNTH_UM = {"deg": 0.4, "t": (13.0, -7.0)}
+
+
+def _nucleus_polygons(rng, out: Path, cx, cy, r: float, mpp: float) -> None:
+    """nucleus_boundaries.parquet: a 12-gon of radius r px around each cell centre (jittered 0.3 px), in Xenium µm
+    (SYNTH_UM); 1 cell in 20 has none (-> central fallback). r = 9 px: wider than the central 2x2 tokens of the
+    8 px-token crops (so the readouts differ there), within them for 64 px resized to 32 (16 px tokens)."""
+    import pandas as pd
+    out.mkdir(parents=True, exist_ok=True)
+    keep = np.flatnonzero(rng.random(len(cx)) >= 0.05)
+    ang = np.linspace(0, 2 * np.pi, 12, endpoint=False)
+    jx, jy = rng.normal(0, 0.3, (2, len(keep), 1))
+    vx = (cx[keep, None] + jx + r * np.cos(ang)) * mpp
+    vy = (cy[keep, None] + jy + r * np.sin(ang)) * mpp
+    th = np.deg2rad(SYNTH_UM["deg"])
+    ux = np.cos(th) * vx - np.sin(th) * vy + SYNTH_UM["t"][0]
+    uy = np.sin(th) * vx + np.cos(th) * vy + SYNTH_UM["t"][1]
+    pd.DataFrame({"cell_id": np.repeat([f"c{j:05d}" for j in keep], len(ang)), "vertex_x": ux.ravel(),
+                  "vertex_y": uy.ravel(), "label_id": np.repeat(keep + 1, len(ang))}).to_parquet(out / "nucleus_boundaries.parquet")
+
+
 def make_synthetic(work: Path, seed: int = 0) -> Path:
     """Slides, coordinates, adata and a config under `work`; returns the config path."""
     import h5py
     import tifffile
     rng = np.random.default_rng(seed)
+    prng = np.random.default_rng(seed + 1)               # nucleus polygons (own stream: the slides stay the same)
     wsi, xen, root = work / "wsi", work / "xenium", work / "bench"
     for d in (wsi, xen, root, work / "wsi_converted"):
         d.mkdir(parents=True, exist_ok=True)
@@ -425,6 +452,7 @@ def make_synthetic(work: Path, seed: int = 0) -> Path:
             fh["y_start"] = (cy - 112).astype(np.float64)
             fh["cell_id"] = np.array(ids)
             fh["cell_type"] = np.array(list(types))
+        _nucleus_polygons(prng, work / "xenium_raw" / f"{s['slide']}_out", cx, cy, 9 * f, mpp)
         # expression: class-dependent Poisson rates
         import anndata as ad
         import pandas as pd
@@ -443,7 +471,7 @@ def make_synthetic(work: Path, seed: int = 0) -> Path:
         wr.writerows(slides)
     cfg = {
         "paths": {"bench_root": str(root), "wsi_raw": str(wsi), "wsi_converted": str(work / "wsi_converted"),
-                  "xenium_processed": str(xen)},
+                  "xenium_processed": str(xen), "xenium_raw": str(work / "xenium_raw")},
         "slides_csv": str(work / "slides.csv"), "cohorts": ["A", "B"], "mapping": "simplified_broad",
         # resampling on here (bench.yaml has it off) so the resampled path (B_s2 at 0.125 um/px) stays tested
         "resolution": {"resample_below_mpp": 0.2, "target_mpp": 0.25},
@@ -457,8 +485,9 @@ def make_synthetic(work: Path, seed: int = 0) -> Path:
                      "grid": {"lr": [1e-2, 1e-3], "weight_decay": [1e-4], "loss_weights": ["none", "by_cell_type"]}},
         "genexp": {"sets": {"GX": {"cohort": "A"}}, "num_genes": 20, "top": [5, 10, 20], "hvg_max_genes": 30,
                    "readout": "auto"},
+        # nucleus at 32 (= the model input: an own 2a file, not the stage-1 one) and 64 (as is + resized)
         "stage2": {"cohorts": ["A", "B"], "fov_px": [16, 32, 64], "inputs": ["as_is", "resized"],
-                   "readouts": ["cls", "central"]},
+                   "readouts": ["cls", "central", "nucleus"], "nucleus_fov_px": [32, 64]},
         "stage3": {"fractions": [0.1, 1.0], "seeds": [0, 1], "mlp": {"hidden": 16, "grid": {
             "lr": [1e-2], "weight_decay": [1e-4], "loss_weights": ["none"]}}},
     }
@@ -529,13 +558,52 @@ def run_synthetic(out: Optional[str] = None, keep: bool = False) -> int:
             from bench.extract.planner import stage_variants
             from bench.report.collect import collect
             got = {(f["stage"], f["variant"], f["readout"]) for f in collect(g)["classify_folds"] if f["stage"] in ("2a", "2b")}
-            want = {("2a", v.name, r) for v in stage_variants(g, "2a", "tiny") for r in ("cls", "central")}
+            want = {("2a", v.name, r) for v in stage_variants(g, "2a", "tiny")
+                    for r in ("cls", "central") + (("nucleus",) if v.nucleus else ())}
             want |= {("2b", v.name, "central") for v in stage_variants(g, "2b", "tiny")}
             print(f"  stage-2 (variant, readout) classified: {len(got)}, expected {len(want)}")
             for x in sorted(want ^ got):
                 print(f"  {'missing' if x in want else 'unexpected'}: {x}")
             return 0 if got == want else 1
-        _step(results, "stage-2a classified for both readouts (cls, central), 2b central only", check_stage2_readouts)
+        _step(results, "stage-2a classified for cls, central (+ nucleus where stored), 2b central only", check_stage2_readouts)
+
+        def check_nuclei():
+            import h5py
+            from bench.data.inspect import load_inspect
+            from bench.data.nuclei import qc_table
+            from bench.extract.planner import stage_variants
+            from bench.registry import load_slides
+            bad = []
+            insp = load_inspect(g)
+            for q in qc_table(g, load_slides(g)):
+                mpp = float(insp.loc[q["slide"], "mpp"])
+                if q["state"] != "ok" or abs(q["fit_um_per_px"] / mpp - 1) > 0.01 or q["median_offset_um"] > 0.5 \
+                        or not 0.9 < q["matched_frac"] < 0.99 or abs(q["rotation_deg"] + SYNTH_UM["deg"]) > 0.05:
+                    bad.append(f"QC {q}")
+            most_differ = []
+            for v in stage_variants(g, "2a", "tiny"):
+                if not v.nucleus:
+                    continue
+                fb, diff, n = 0, 0, 0
+                for p in sorted((g.root / "embeddings" / "stage2a" / "tiny" / v.name).glob("*/embeddings_dataset.h5")):
+                    with h5py.File(p, "r") as f:
+                        k = f["nucleus_tokens"][()]
+                        a, c = f["embeddings_nucleus"][()].astype(np.float32), f["embeddings_central"][()].astype(np.float32)
+                    fb += int((k == 0).sum())
+                    n += len(k)
+                    diff += int((np.abs(a - c).max(1) > 1e-3)[k > 0].sum())
+                    if not np.allclose(a[k == 0], c[k == 0], atol=1e-2):
+                        bad.append(f"{v.name}/{p.parent.name}: fallback rows differ from central")
+                print(f"  {v.name}: {n} cells, {fb} without nucleus tokens (central), {diff} with nucleus != central")
+                if n == 0 or not 0.01 < fb / n < 0.15:
+                    bad.append(f"{v.name}: fallback {fb}/{n}")
+                most_differ.append(diff > 0.5 * (n - fb))
+            if not any(most_differ):
+                bad.append("the nucleus readout equals central everywhere")
+            for b in bad:
+                print("  " + b)
+            return 1 if bad else 0
+        _step(results, "nucleus polygons: fitted µm/px and offsets; nucleus readout stored, central fallback", check_nuclei)
 
         def check_tile_fill():
             import h5py

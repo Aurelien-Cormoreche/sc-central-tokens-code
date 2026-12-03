@@ -9,6 +9,7 @@ paths:
   xenium_processed: ${env:XENIUM_PROCESSED_OUTPUT_ROOT}   # {slide}/patch_coordinates.h5, {slide}/adata.h5ad
   hf_home: ${env:HF_HOME,}
   alignment: ${env:ALIGNMENT_MATRIX_ROOT,}               # {slide}_he_imagealignment.csv: pixel-size fallback + cross-check
+  xenium_raw: ${env:XENIUM_OUTPUT_ROOT,}                 # {slide}_out/nucleus_boundaries.parquet (2a nucleus readout)
   # optional notebooks/check_wsi_openslide.ipynb manifest (dataset, converted, wsi_filename, status);
   # without it, inspect looks for {slide}{_he_image.ome.tif|_registered_HE[.ome].tif} (converted root first)
   wsi_manifest: ${env:BENCH_WSI_MANIFEST,}
@@ -125,13 +126,24 @@ stage2:
   # to the model's input_px (fov{F}_in{N}; UNI2 N = 224: native token grid, um per input px x F/N). Both run; F == N
   # is one file (the stage-1 one). Same for the 2b tiles (mc{T}, mc{T}_in{N}).
   inputs: [as_is, resized]
-  # readouts classified at 2a for every variant (no re-extraction: the 2a files store both). Gate 2 reads the
-  # Gate-1 readout (always classified); 2b is central only.
-  readouts: [cls, central]
+  # readouts classified at 2a for every variant (no re-extraction: the 2a files store cls and central). Gate 2 reads
+  # the Gate-1 readout (always classified); 2b is central only. nucleus: only the crop sizes of nucleus_fov_px.
+  readouts: [cls, central, nucleus]
+  # crop sizes whose 2a files also store the nucleus readout (mean of the tokens overlapping the cell's Xenium nucleus
+  # polygon; `bench nuclei` first). 224 then gets its own 2a file instead of reusing the stage-1 one.
+  nucleus_fov_px: [224, 448]
   # Gate 2 (2026-12-03): 448. Central readout, the 448 crop resized to 224 vs the 224 crop: +0.005 test (CI -0.007..+0.013,
   # 23/32 folds; SPLIT fold L1 -0.13: its tumour read as Epithelial, a lung-only class), +0.014 val (32/32 folds).
   # 2b then runs mc448 (fed at 448) and mc448_in224 (resized), matching the best single-cell variant fov448_in224.
   multicell: {tile_px: 448, central_frac: 0.5}
+
+# Xenium nucleus polygons for the 2a nucleus readout (`bench nuclei`, then `bench nuclei --qc`). µm -> slide px is
+# fitted per slide on the cells (polygon centroid -> manifest cell centre); no alignment file is used.
+nuclei:
+  sources: ["{slide}_out/nucleus_boundaries.parquet", "{slide}/nucleus_boundaries.parquet",
+            "{slide}_out/nucleus_boundaries.csv.gz", "{slide}/nucleus_boundaries.csv.gz"]   # under paths.xenium_raw
+  max_median_offset_um: 4.0     # fail a slide whose nucleus centroids sit further than this from the cell centres
+  min_matched_frac: 0.5         # fail a slide where fewer cells have a nucleus polygon
 
 stage3:
   fractions: [0.005, 0.01, 0.05, 1.0]

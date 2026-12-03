@@ -56,6 +56,7 @@ th:first-child, td:first-child, td.l, th.l { text-align: left; }
 tr.click { cursor: pointer; } tr.click:hover td { background: var(--wash); }
 td.best { font-weight: 700; }
 td.hm { cursor: pointer; border: 2px solid var(--surface); border-radius: 4px; min-width: 64px; text-align: center; }
+td.hm .ci { display: block; font-size: 10px; opacity: .8; font-variant-numeric: tabular-nums; white-space: nowrap; }
 td.hm:hover, td.hm:focus { outline: 2px solid var(--ink); outline-offset: -2px; }
 .tools { display: flex; justify-content: space-between; align-items: center; margin: 6px 0; gap: 8px; }
 .tools .cap { color: var(--muted); font-size: 12px; }
@@ -168,7 +169,7 @@ function seqColor(v, lo, hi) {
   return [ramp[i], darkFill ? "#ffffff" : "#0b0b0b"];
 }
 // rows: [{label, key}], cols: [{label, key}], get(rk, ck) -> {v, ci, n} ; onClick(rk, ck)
-function heatmap(rows, cols, get, {name, caption, onClick, fmt = f3} = {}) {
+function heatmap(rows, cols, get, {name, caption, onClick, fmt = f3, ciInCell = false} = {}) {
   const vals = []; rows.forEach(r => cols.forEach(c => { const g = get(r.key, c.key); if (g && g.v != null) vals.push(g.v); }));
   const lo = Math.min(...vals), hi = Math.max(...vals);
   const colBest = {}; cols.forEach(c => { colBest[c.key] = Math.max(...rows.map(r => (get(r.key, c.key) || {}).v ?? -Infinity)); });
@@ -177,7 +178,8 @@ function heatmap(rows, cols, get, {name, caption, onClick, fmt = f3} = {}) {
     const g = get(r.key, c.key) || {}; const [bg, fg] = seqColor(g.v, lo, hi);
     const best = g.v != null && g.v === colBest[c.key];
     const td = el("td", {class: "hm" + (best ? " best" : ""), tabindex: 0, style: bg ? `background:${bg};color:${fg}` : "",
-      onclick: () => onClick && g.v != null && onClick(r.key, c.key)}, g.v == null ? "–" : fmt(g.v) + (best ? " ▲" : ""));
+      onclick: () => onClick && g.v != null && onClick(r.key, c.key)}, g.v == null ? "–" : fmt(g.v) + (best ? " ▲" : ""),
+      ciInCell && g.v != null && g.ci && g.ci[0] != null ? el("span", {class: "ci"}, `${fmt(g.ci[0])}–${fmt(g.ci[1])}`) : "");
     const show = e => tip(e, [el("div", {}, el("b", {}, g.v == null ? "no result" : fmt(g.v)), " ", r.label),
       el("div", {}, c.label), g.ci && g.ci[0] != null ? el("div", {}, `95% CI over donors ${fmt(g.ci[0])}–${fmt(g.ci[1])}`) : "",
       g.n ? el("div", {}, `${g.n}`) : "", onClick && g.v != null ? el("div", {style: "color:var(--muted)"}, "click for per-class F1 and confusion") : ""]);
@@ -204,9 +206,69 @@ function niceTicks(lo, hi, n = 4) {
   const ticks = []; for (let v = a; v <= b + step / 2; v += step) ticks.push(+v.toFixed(dec + 2));
   return {ticks, dec};
 }
-// a series' key in legends and tooltips: a short bar, dashed for a dashed series
-const swatch = (s, w = 12) => el("i", {style: `display:inline-block;width:${w}px;height:3px;border-radius:2px;vertical-align:middle;margin-right:6px;background:${
-  s.dash ? `repeating-linear-gradient(90deg, ${s.color} 0 4px, transparent 4px 6px)` : s.color}`});
+// a series' key in legends and tooltips: a short bar, drawn with the series' dash pattern ("on off" px; true = "6 4")
+const dashOf = s => s.dash === true ? "6 4" : s.dash || null;
+const swatch = (s, w = 12) => { const d = dashOf(s); const [a, b] = d ? d.split(" ").map(Number) : [0, 0];
+  return el("i", {style: `display:inline-block;width:${w}px;height:3px;border-radius:2px;vertical-align:middle;margin-right:6px;background:${
+    d ? `repeating-linear-gradient(90deg, ${s.color} 0 ${a * 0.7}px, transparent ${a * 0.7}px ${(a + b) * 0.7}px)` : s.color}`}); };
+// 95% CI over test donors and s.d. over folds of a summary row, for any metric (slide-mean: s.d. only)
+const ciOf = (r, m) => { const c = r["ci_" + m] || (m === "macro_f1_present" ? [r.ci_lo, r.ci_hi] : null); return c && c[0] != null ? c : null; };
+const sdOf = (r, m) => r["sd_" + m] ?? null;
+// horizontal dot plot, one row per group, one dot (+ CI bar) per series; a zero line when the range spans 0
+// items: [{group, series, v, lo, hi, tip}]; series: [{key, name, color}]
+function dotPlot(items, groups, series, {xLabel = "", width = 460, rowH = 24, domain = null, fmt = f3} = {}) {
+  if (!items.length) return el("div", {class: "empty"}, "No results yet.");
+  const W = width, L = 120, R = 30, T = 6, B = 38, H = T + B + groups.length * rowH;
+  const vals = domain || items.flatMap(d => [d.lo ?? d.v, d.hi ?? d.v]).filter(x => x != null);
+  const {ticks, dec} = niceTicks(Math.min(0, ...vals), Math.max(0, ...vals));
+  const x0 = ticks[0], x1 = ticks[ticks.length - 1];
+  const X = v => L + (Math.min(Math.max(v, x0), x1) - x0) / (x1 - x0) * (W - L - R);
+  const svg = svgEl("svg", {viewBox: `0 0 ${W} ${H}`, width: "100%", style: `max-width:${Math.round(W * 1.15)}px;display:block`, role: "img", "aria-label": xLabel});
+  ticks.forEach(v => { svg.append(svgEl("line", {x1: X(v), x2: X(v), y1: T, y2: H - B, stroke: v === 0 ? "var(--axis)" : "var(--grid)", "stroke-width": v === 0 ? 1.5 : 1}));
+    const t = svgEl("text", {x: X(v), y: H - B + 16, "text-anchor": "middle"}); t.textContent = (v > 0 && x0 < 0 ? "+" : "") + v.toFixed(dec); svg.append(t); });
+  const xl = svgEl("text", {x: (L + W - R) / 2, y: H - 6, "text-anchor": "middle"}); xl.textContent = xLabel; svg.append(xl);
+  groups.forEach((gname, gi) => { const yc = T + (gi + 0.5) * rowH;
+    const t = svgEl("text", {x: L - 8, y: yc + 4, "text-anchor": "end"}); t.textContent = gname; svg.append(t);
+    series.forEach((sr, si) => { const d = items.find(x => x.group === gname && x.series === sr.key); if (!d || d.v == null) return;
+      const y = yc + (si - (series.length - 1) / 2) * 7;
+      if (d.lo != null && d.hi != null) svg.append(svgEl("line", {x1: X(d.lo), x2: X(d.hi), y1: y, y2: y, stroke: sr.color, "stroke-width": 2, opacity: .7}));
+      svg.append(svgEl("circle", {cx: X(d.v), cy: y, r: 4, fill: sr.color, stroke: "var(--surface)", "stroke-width": 2}));
+      const hit = svgEl("circle", {cx: X(d.v), cy: y, r: 9, fill: "transparent"});
+      hit.addEventListener("pointermove", e => tip(e, [el("div", {}, el("b", {}, (d.v > 0 ? "+" : "") + fmt(d.v)), " ", gname, " · ", sr.name),
+        d.lo != null ? el("div", {}, `95% CI ${fmt(d.lo)} to ${fmt(d.hi)}`) : "", d.tip ? el("div", {style: "color:var(--ink-2)"}, d.tip) : ""]));
+      hit.addEventListener("pointerleave", untip); svg.append(hit); }); });
+  const legend = series.length > 1 ? el("div", {class: "legend"}, series.map(sr => el("span", {}, swatch(sr, 12), sr.name))) : "";
+  return el("div", {}, legend, svg);
+}
+// scatter with a log x axis and labelled points: [{x, y, label, tip}]
+function scatterLog(points, {xLabel = "", yLabel = "", width = 520, height = 280} = {}) {
+  const pts = points.filter(p => p.x > 0 && p.y != null);
+  if (!pts.length) return el("div", {class: "empty"}, "No training counts recorded for these folds.");
+  const W = width, H = height, L = 56, R = 90, T = 12, B = 40;
+  const e0 = Math.floor(Math.log10(Math.min(...pts.map(p => p.x)))), e1 = Math.ceil(Math.log10(Math.max(...pts.map(p => p.x))) + 1e-9);
+  const X = x => L + (Math.log10(x) - e0) / Math.max(e1 - e0, 1) * (W - L - R);
+  const {ticks, dec} = niceTicks(Math.max(0, Math.min(...pts.map(p => p.y))), Math.min(1, Math.max(...pts.map(p => p.y))));
+  const y0 = ticks[0], y1 = ticks[ticks.length - 1];
+  const Y = y => T + (1 - (y - y0) / (y1 - y0)) * (H - T - B);
+  const svg = svgEl("svg", {viewBox: `0 0 ${W} ${H}`, width: "100%", style: `max-width:${Math.round(W * 1.15)}px;display:block`, role: "img", "aria-label": yLabel + " vs " + xLabel});
+  ticks.forEach(v => { svg.append(svgEl("line", {x1: L, x2: W - R, y1: Y(v), y2: Y(v), stroke: "var(--grid)"}));
+    const t = svgEl("text", {x: L - 6, y: Y(v) + 4, "text-anchor": "end"}); t.textContent = v.toFixed(dec); svg.append(t); });
+  for (let e = e0; e <= e1; e++) { const t = svgEl("text", {x: X(10 ** e), y: H - B + 16, "text-anchor": "middle"});
+    t.textContent = e >= 6 ? `${10 ** (e - 6)}M` : e >= 3 ? `${10 ** (e - 3)}k` : String(10 ** e); svg.append(t);
+    svg.append(svgEl("line", {x1: X(10 ** e), x2: X(10 ** e), y1: T, y2: H - B, stroke: "var(--grid)"})); }
+  svg.append(svgEl("line", {x1: L, x2: W - R, y1: H - B, y2: H - B, stroke: "var(--axis)"}));
+  const xl = svgEl("text", {x: (L + W - R) / 2, y: H - 6, "text-anchor": "middle"}); xl.textContent = xLabel; svg.append(xl);
+  const yl = svgEl("text", {x: 12, y: (T + H - B) / 2, transform: `rotate(-90 12 ${(T + H - B) / 2})`, "text-anchor": "middle"}); yl.textContent = yLabel; svg.append(yl);
+  // labels right of their dot, pushed apart vertically (>= 12 px) when dots sit close
+  const ly = new Map(); let prev = -Infinity;
+  [...pts].sort((a, b) => Y(a.y) - Y(b.y)).forEach(p => { const y = Math.max(Y(p.y) + 4, prev + 12); ly.set(p, y); prev = y; });
+  pts.forEach(p => { svg.append(svgEl("circle", {cx: X(p.x), cy: Y(p.y), r: 5, fill: COLORS[0], stroke: "var(--surface)", "stroke-width": 2}));
+    const t = svgEl("text", {x: X(p.x) + 8, y: ly.get(p), style: "fill:var(--ink-2)"}); t.textContent = p.label; svg.append(t);
+    const hit = svgEl("circle", {cx: X(p.x), cy: Y(p.y), r: 10, fill: "transparent"});
+    hit.addEventListener("pointermove", e => tip(e, [el("div", {}, el("b", {}, p.label)), el("div", {}, p.tip || "")]));
+    hit.addEventListener("pointerleave", untip); svg.append(hit); });
+  return svg;
+}
 // series: [{name, color, points: [{x, y, lo?, hi?}], dash?}]; dodge = px between series at one x (keeps error bars apart)
 function lineChart(series, {xLog = 10, xFmt = String, yLabel = "", xLabel = "", height = 260, width = 640, bounded = true, dodge = 0} = {}) {
   const W = width, H = height, L = 64, R = 16, T = 12, B = 40;
@@ -237,7 +299,7 @@ function lineChart(series, {xLog = 10, xFmt = String, yLabel = "", xLabel = "", 
       svg.append(svgEl("line", {x1: SX(q.x), x2: SX(q.x), y1: Y(q.lo), y2: Y(q.hi), stroke: s.color, "stroke-width": 1.5, opacity: .7}));
       [q.lo, q.hi].forEach(v => svg.append(svgEl("line", {x1: SX(q.x) - 3, x2: SX(q.x) + 3, y1: Y(v), y2: Y(v), stroke: s.color, "stroke-width": 1.5, opacity: .7}))); } });
     if (p.length > 1) svg.append(svgEl("path", {d: p.map((q, i) => (i ? "L" : "M") + SX(q.x) + " " + Y(q.y)).join(" "),
-      fill: "none", stroke: s.color, "stroke-width": 2, "stroke-linejoin": "round", ...(s.dash ? {"stroke-dasharray": "6 4"} : {})}));
+      fill: "none", stroke: s.color, "stroke-width": 2, "stroke-linejoin": "round", ...(dashOf(s) ? {"stroke-dasharray": dashOf(s)} : {})}));
     p.forEach(q => svg.append(svgEl("circle", {cx: SX(q.x), cy: Y(q.y), r: 4, fill: s.color, stroke: "var(--surface)", "stroke-width": 2})));
   });
   const hair = svgEl("line", {y1: T, y2: H - B, stroke: "var(--axis)", "stroke-width": 1, visibility: "hidden"}); svg.append(hair);
@@ -265,10 +327,19 @@ function detail(filter, title) {
   const fs = folds(filter);
   if (!fs.length) return;
   const classes = uniq(fs.flatMap(f => f.classes));
-  const pcf = classes.map(c => ({cls: c, f1: mean(fs.map(f => f.test.per_class_f1[c])), support: fs.reduce((s, f) => s + (f.test.support[c] || 0), 0)}));
+  const tcount = (f, c) => (f.train_counts || {})[c];
+  const pcf = classes.map(c => { const tr = fs.map(f => tcount(f, c)).filter(v => v != null);
+    return {cls: c, f1: mean(fs.map(f => f.test.per_class_f1[c]).filter(v => v != null)), support: fs.reduce((s, f) => s + (f.test.support[c] || 0), 0),
+      train: tr.length ? mean(tr) : null, folds: fs.filter(f => f.test.per_class_f1[c] != null).length}; });
   const k = fs[0].classes.length, same = fs.every(f => f.classes.join() === fs[0].classes.join());
   const parts = [el("p", {class: "sub"}, `${fs.length} fold(s). Per-class F1 = mean over folds; confusion = summed over folds (rows true, columns predicted).`)];
-  parts.push(table([{key: "cls", label: "class", cls: "l"}, {key: "f1", label: "F1", fmt: f3}, {key: "support", label: "test cells"}], pcf, {name: "per_class_f1"}));
+  parts.push(el("h3", {}, "Training cells vs F1, per cell type"));
+  parts.push(el("p", {class: "sub"}, "x: training cells of the type (mean over folds; manifest counts over the fold's training slides, Stage-3 subsets by the subset rule), log scale. y: test F1 of the type (mean over folds)."));
+  parts.push(scatterLog(pcf.map(r => ({x: r.train, y: r.f1, label: r.cls,
+    tip: `F1 ${f3(r.f1)} · ${r.train == null ? "–" : Math.round(r.train).toLocaleString()} training cells · ${r.support.toLocaleString()} test cells · ${r.folds} fold(s)`})),
+    {xLabel: "training cells of the type (log)", yLabel: "F1 of the type"}));
+  parts.push(table([{key: "cls", label: "class", cls: "l"}, {key: "f1", label: "F1", fmt: f3}, {key: "train", label: "training cells (mean over folds)", fmt: v => v == null ? "–" : Math.round(v).toLocaleString()},
+    {key: "support", label: "test cells"}], pcf, {name: "per_class_f1"}));
   if (same) {
     const cm = fs[0].classes.map((_, i) => fs[0].classes.map((_, j) => fs.reduce((s, f) => s + f.test.confusion_matrix[i][j], 0)));
     const rows = fs[0].classes.map(c => ({key: c, label: "true " + c})), cols = fs[0].classes.map(c => ({key: c, label: "pred " + c}));
@@ -362,10 +433,19 @@ function pageStage1() {
   if (state.scheme !== "single_cohort") {
     const tasks = uniq(rows.map(r => r.task)).sort();
     out.push(el("section", {class: "card"}, el("h2", {}, `Model × readout, ${MLABEL[state.metric]}`),
-      el("p", {class: "sub"}, "Click a cell for per-class F1, the confusion matrix, folds and slides. Hover for the 95% bootstrap CI over test donors."),
+      el("p", {class: "sub"}, "Each cell: mean over folds, and below it the 95% bootstrap CI over test donors (none for the slide-mean metric). Click a cell for per-class F1, training cells per type, the confusion matrix, folds and slides."),
       heatmap(mrRows(rows), tasks.map(t => ({key: t, label: taskLabel(t)})), (rk, t) => { const r = rows.find(x => mr(x) === rk && x.task === t);
-        return r ? {v: value(r, state.metric), ci: [r.ci_lo, r.ci_hi], n: `${r.n_folds} fold(s)`} : null; },
-        {name: `stage1_${state.scheme}`, onClick: (rk, t) => detail({stage: "1", scheme: state.scheme, task: t, model: rk.split(" · ")[0], readout: rk.split(" · ")[1], variant: "native", frac: null}, `${rk} — ${taskLabel(t)}`)})));
+        return r ? {v: value(r, state.metric), ci: ciOf(r, state.metric), n: `${r.n_folds} fold(s), s.d. over folds ${sdOf(r, state.metric) == null ? "–" : f3(sdOf(r, state.metric))}`} : null; },
+        {name: `stage1_${state.scheme}`, ciInCell: true, onClick: (rk, t) => detail({stage: "1", scheme: state.scheme, task: t, model: rk.split(" · ")[0], readout: rk.split(" · ")[1], variant: "native", frac: null}, `${rk} — ${taskLabel(t)}`)}),
+      el("h3", {}, "Mean, 95% CI and spread"),
+      table([{key: "task", fmt: taskLabel, cls: "l"}, {key: "model", cls: "l"}, {key: "readout", cls: "l"}, {key: "v", label: MLABEL[state.metric], fmt: f3},
+        {key: "lo", label: "CI low", fmt: f3}, {key: "hi", label: "CI high", fmt: f3}, {key: "sd", label: "s.d. over folds", fmt: f3},
+        {key: "n_folds", label: "folds"}, {key: "n_donors", label: "test donors"}],
+        rows.map(r => { const c = ciOf(r, state.metric) || [null, null]; return {task: r.task, model: r.model, readout: r.readout, v: value(r, state.metric),
+          lo: c[0], hi: c[1], sd: sdOf(r, state.metric), n_folds: r.n_folds, n_donors: r.n_donors}; })
+          .sort((a, b) => a.task.localeCompare(b.task) || (b.v ?? -1) - (a.v ?? -1)),
+        {name: `stage1_${state.scheme}_ci`, caption: "within a task: best first",
+         onRow: r => detail({stage: "1", scheme: state.scheme, task: r.task, model: r.model, readout: r.readout, variant: "native", frac: null}, `${r.model} · ${r.readout} — ${taskLabel(r.task)}`)})));
   } else {
     // train x test matrix from per-slide results (off-diagonal) and within-cohort results (diagonal)
     const keys = mrRows(rows).map(k => k.key);
@@ -389,6 +469,7 @@ function pageStage1() {
             : detail({stage: "1", scheme: "single_cohort", task: "single:" + r, model: m, readout: rd, variant: "native", frac: null}, `${state.model} — train ${r}`)})));
     }
   }
+  out.push(transferSection());
   // gene expression
   const gx = D.genexp_summary || [];
   const sets = uniq(gx.map(r => r.set)).sort();
@@ -400,6 +481,35 @@ function pageStage1() {
     el("p", {class: "sub"}, "Distribution over genes of the per-gene Pearson r (mean over folds): whiskers 5–95th percentile, box 25–75th, tick = median."), box,
     table([{key: "model", cls: "l"}, {key: "readout", cls: "l"}, ...Object.keys(sub[0] || {}).filter(k => k.startsWith("mean_") || k.startsWith("median_")).map(k => ({key: k, label: k.replace(/_/g, " "), fmt: f3})), {key: "n_folds", label: "folds"}], sub, {name: `genexp_${state.set}`})));
   return out;
+}
+// within -> cross-cohort loss, and cross-cohort vs the best single training cohort (collect.transfer)
+function transferSection() {
+  const met = state.metric.replace(/^slide_mean_/, "");
+  let tr = (D.transfer || []).filter(r => r.metric === met);
+  if (state.readout !== "all") tr = tr.filter(r => r.readout === state.readout);
+  const readouts = uniq(tr.map(r => r.readout)).sort();
+  const series = readouts.map((r, i) => ({key: r, name: r, color: COLORS[i % COLORS.length]}));
+  const models = uniq(tr.map(r => r.model)).sort();
+  const panel = (kind, xLabel, tipf) => { const rows = tr.filter(r => r.kind === kind);
+    const cohorts = uniq(rows.map(r => r.cohort)).sort();
+    const domain = rows.flatMap(r => [r.diff_ci[0] ?? r.diff, r.diff_ci[1] ?? r.diff]).filter(v => v != null);
+    return el("div", {class: "grid2"}, cohorts.map(c => el("div", {}, el("h3", {}, `held-out ${c}`),
+      dotPlot(rows.filter(r => r.cohort === c).map(r => ({group: r.model, series: r.readout, v: r.diff, lo: r.diff_ci[0], hi: r.diff_ci[1], tip: tipf(r)})),
+        models.filter(m => rows.some(r => r.cohort === c && r.model === m)), series, {xLabel, domain})))); };
+  const tbl = (kind, extra) => table([{key: "cohort", label: "held-out cohort", cls: "l"}, {key: "model", cls: "l"}, {key: "readout", cls: "l"}, ...extra,
+    {key: "diff", label: "difference", fmt: f3}, {key: "lo", label: "CI low", fmt: f3}, {key: "hi", label: "CI high", fmt: f3}, {key: "n_donors", label: "donors"}],
+    tr.filter(r => r.kind === kind).map(r => ({...r, lo: r.diff_ci[0], hi: r.diff_ci[1]})).sort((a, b) => a.cohort.localeCompare(b.cohort) || a.model.localeCompare(b.model)),
+    {name: kind});
+  const ml = MLABEL[met] || met;
+  return el("section", {class: "card"}, el("h2", {}, "Cross-cohort transfer"),
+    el("p", {class: "sub"}, `Same test donors on both sides: per donor, the mean of its slides' ${ml}; dot = mean over the held-out cohort's donors, bar = 95% bootstrap CI over donors. The label spaces differ (within: the classes of the fold's training donors; cross: the classes shared by training and test cohorts).`),
+    el("h3", {}, "Loss from within-cohort to cross-cohort (within − cross; > 0 = cross-cohort loses)"),
+    panel("within_minus_cross", `within − cross, ${ml}`, r => `within ${f3(r.a)} · cross ${f3(r.b)} · ${r.n_donors} donors`),
+    tbl("within_minus_cross", [{key: "a", label: "within", fmt: f3}, {key: "b", label: "cross", fmt: f3}]),
+    el("h3", {}, "Cross-cohort vs the best single training cohort (cross − best single; > 0 = pooling the other cohorts helps)"),
+    el("p", {class: "sub"}, "Best single = the training cohort of the single-cohort scheme with the highest mean on the held-out cohort's donors (picked on test, so the comparison favours it)."),
+    panel("cross_minus_best_single", `cross − best single, ${ml}`, r => `cross ${f3(r.a)} · best single (${r.best_single}) ${f3(r.b)} · ${r.n_donors} donors`),
+    tbl("cross_minus_best_single", [{key: "a", label: "cross", fmt: f3}, {key: "best_single", label: "best single", cls: "l"}, {key: "b", label: "best single score", fmt: f3}]));
 }
 function boxes(rows) {
   const W = 640, rowH = 26, L = 150, R = 16, H = rows.length * rowH + 30;
@@ -431,18 +541,19 @@ function pageStage2() {
   const modes = [{name: "fed at crop size", color: COLORS[0], has: p => p.input == null},
     ...(nIn ? [{name: `resized to ${nIn} px`, color: COLORS[1], has: p => p.input === nIn || (p.input == null && p.px === nIn)}] : [])];
   const g1r = ((M.gate1 || {}).chosen || {}).readout;
-  const RL = {cls: "CLS", central: "central"};
+  const RL = {cls: "CLS", central: "central", nucleus: "nucleus"};
+  const DASHES = [null, "6 4", "1.5 3.5"], DNAME = ["solid lines", "dashed", "dotted"];
   const rds = uniq(rows.map(r => r.readout)).sort((a, b) => (b === g1r) - (a === g1r) || a.localeCompare(b));   // Gate-1 readout first
   const pt = r => ({x: pv(r.variant).px, y: value(r, state.metric), lo: r.ci_lo != null && state.metric === "macro_f1_present" ? r.ci_lo : null, hi: state.metric === "macro_f1_present" ? r.ci_hi : null});
   const charts = tasks.map(t => { const rt = rows.filter(r => r.task === t && pv(r.variant));
-    const series = rds.flatMap(rd => modes.map(m => ({name: (rds.length > 1 ? RL[rd] + " · " : "") + m.name, color: m.color, dash: rd !== rds[0],
+    const series = rds.flatMap(rd => modes.map(m => ({name: (rds.length > 1 ? RL[rd] + " · " : "") + m.name, color: m.color, dash: DASHES[rds.indexOf(rd)],
       points: rt.filter(r => r.readout === rd && m.has(pv(r.variant))).map(pt)}))).filter(s => s.points.length);
     return el("div", {}, el("h3", {}, taskLabel(t)), lineChart(series, {xLog: 2, xLabel: "crop size (px)", yLabel: MLABEL[state.metric], width: 480, dodge: 4})); });
   const sk = r => `${r.task}|${rds.indexOf(r.readout)}|${r.resized ? 1 : 0}|${String(r.crop_px).padStart(5, "0")}`;     // task, readout, as is first, crop size
   const rowsT = rows.map(r => { const p = pv(r.variant) || {}; return {...r, crop_px: p.px, model_px: p.input ?? p.px, resized: p.input != null}; })
     .sort((a, b) => sk(a).localeCompare(sk(b)));
   out.push(el("section", {class: "card"}, el("h2", {}, "2a — crop size (field of view)"),
-    el("p", {class: "sub"}, `Gate-1 model, ${rds.length > 1 ? `readouts ${rds.map(r => RL[r] || r).join(" (solid lines) and ")} (dashed)` : "Gate-1 readout"}, within-cohort leave-one-donor-out. A crop of F px around each cell at the slide's pixel size, either fed at F px (rounded up to the patch size; position embeddings interpolated to the F/patch grid)${nIn ? ` or resized to the model's ${nIn} px input (native token grid; µm per input px × F/${nIn})` : ""}. Error bars: 95% bootstrap CI over test donors (macro F1 only).`),
+    el("p", {class: "sub"}, `Gate-1 model, ${rds.length > 1 ? `readouts ${rds.map((r, i) => `${RL[r] || r} (${DNAME[i] || "dashed"})`).join(", ")}` : "Gate-1 readout"}${rds.includes("nucleus") ? " — nucleus: mean of the tokens overlapping the cell's Xenium nucleus polygon, only at the crop sizes where it was extracted" : ""}, within-cohort leave-one-donor-out. A crop of F px around each cell at the slide's pixel size, either fed at F px (rounded up to the patch size; position embeddings interpolated to the F/patch grid)${nIn ? ` or resized to the model's ${nIn} px input (native token grid; µm per input px × F/${nIn})` : ""}. Error bars: 95% bootstrap CI over test donors (macro F1 only).`),
     el("div", {class: "grid2"}, charts),
     table([{key: "task", fmt: taskLabel, cls: "l"}, {key: "variant", cls: "l"}, {key: "crop_px", label: "crop px"}, {key: "model_px", label: "model input px"}, {key: "readout", cls: "l"}, {key: state.metric, label: MLABEL[state.metric], fmt: (_, r) => f3(value(r, state.metric))},
       {key: "ci_lo", label: "CI low", fmt: f3}, {key: "ci_hi", label: "CI high", fmt: f3}, {key: "n_folds", label: "folds"}], rowsT, {name: "stage2a", onRow: r => detail({stage: "2a", task: r.task, variant: r.variant, model: r.model, readout: r.readout}, `${r.variant} — ${taskLabel(r.task)}`)})));

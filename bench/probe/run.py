@@ -153,6 +153,8 @@ def plan_jobs(cfg: BenchConfig, stage: str, models: List[str], slides: List[Slid
         if stage in ("2", "2a"):
             for r in stage2_readouts(cfg):
                 for v in planner.stage_variants(cfg, "2a", m):
+                    if r == "nucleus" and not v.nucleus:
+                        continue                  # stored only for stage2.nucleus_fov_px
                     jobs.append(_make_job(cfg, "2a", "within", m, r, v.name, s2))
         if stage in ("2", "2b") and cfg.stage2.multicell.tile_px is not None:
             for v in planner.stage_variants(cfg, "2b", m):

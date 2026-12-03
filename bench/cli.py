@@ -1,6 +1,6 @@
 """`bench` command line. Every command takes --config, --smoke, --dry-run, --models, --datasets.
 
-Data preparation (CPU):   fetch-weights, inspect, crops, overview, darkspots, manifest
+Data preparation (CPU):   fetch-weights, inspect, crops, overview, darkspots, manifest, nuclei (2a nucleus readout)
 Jobs (SLURM arrays):      extract, classify, genexp, scaling   (--local: run the bins here)
 Results:                  report, status, retry, calibrate
 Checks:                   smoke [--synthetic]
@@ -170,6 +170,26 @@ def cmd_darkspots(cfg: BenchConfig, args) -> int:
     return _run_jobs(cfg, args, "darkspots", jobs, res, overhead_s=30, max_s=4 * 3600)
 
 
+def cmd_nuclei(cfg: BenchConfig, args) -> int:
+    """Xenium nucleus polygons of the stage-2 slides in extraction px (stage-2a nucleus readout; CPU array).
+    --qc: print the per-slide QC (cells with a polygon, fitted µm/px, nucleus-to-cell-centre offset) and exit."""
+    from bench.data import nuclei
+    from bench.data.inspect import load_inspect
+    slides = _slides(cfg, args)
+    if args.qc:
+        rows = nuclei.qc_table(cfg, slides)
+        cols = ["slide", "state", "cells", "matched_frac", "fit_um_per_px", "slide_um_per_px", "rotation_deg",
+                "median_offset_um", "p95_offset_um"]
+        print("  ".join(cols))
+        for r in rows:
+            print("  ".join(str(r.get(c, "")) for c in cols))
+        return 0 if all(r["state"] == "ok" for r in rows) else 1
+    jobs = nuclei.plan_jobs(cfg, slides, load_inspect(cfg))
+    res = {"unit": "CPU", "partition": cfg.slurm.cpu_partition, "gres": "", "cpus": cfg.slurm.cpus,
+           "mem_gb": cfg.slurm.cpu_mem_gb}
+    return _run_jobs(cfg, args, "nuclei", jobs, res, overhead_s=30, max_s=2 * 3600)
+
+
 def cmd_manifest(cfg: BenchConfig, args) -> int:
     from bench.data.darkspots import darkspot_path
     from bench.data.inspect import load_inspect
@@ -289,6 +309,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p = sub.add_parser("darkspots", help="black/no-data/unreadable block maps (CPU array)")
     _common(p, jobs=True)
     p.set_defaults(fn=cmd_darkspots)
+
+    p = sub.add_parser("nuclei", help="Xenium nucleus polygons of the stage-2 slides (2a nucleus readout; CPU array)")
+    _common(p, jobs=True)
+    p.add_argument("--qc", action="store_true", help="print the per-slide QC table and exit")
+    p.set_defaults(fn=cmd_nuclei)
 
     p = sub.add_parser("manifest", help="global cell manifest with drop reasons and hashes")
     _common(p)

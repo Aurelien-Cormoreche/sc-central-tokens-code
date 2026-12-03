@@ -109,6 +109,8 @@ def _done_check(kind: str) -> Callable:
         from bench.genexp.run import job_done
     elif kind == "darkspots":
         from bench.data.darkspots import job_done
+    elif kind == "nuclei":
+        from bench.data.nuclei import job_done
     else:
         raise KeyError(f"unknown job kind {kind!r}")
     return job_done
@@ -124,6 +126,8 @@ def _runner(kind: str) -> Callable:
         from bench.genexp.run import run_genexp_bin as f
     elif kind == "darkspots":
         from bench.data.darkspots import run_darkspots_bin as f
+    elif kind == "nuclei":
+        from bench.data.nuclei import run_nuclei_bin as f
     else:
         raise KeyError(f"unknown job kind {kind!r}")
     return f

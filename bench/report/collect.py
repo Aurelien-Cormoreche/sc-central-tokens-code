@@ -3,7 +3,10 @@
 Classification: one record per fold (stage, scheme, task, model, readout, variant, probe, frac,
 seed), plus `summary` rows per task: the task score is the mean over folds of the fold's test
 metric (a within-cohort fold = one held-out donor; a cross-cohort fold = one held-out cohort),
-with a bootstrap 95% CI over test donors.
+with a bootstrap 95% CI over test donors (every metric: ci_{metric}; ci_lo/ci_hi = macro F1 present) and the s.d.
+over folds (sd_{metric}).
+Per fold: train_counts = training cells per class (manifest class counts of the train slides; Stage-3 subsets by
+the subset rule). transfer: within -> cross-cohort and cross -> best single-cohort differences, paired per donor.
 """
 from __future__ import annotations
 
@@ -93,6 +96,10 @@ def summarize_classify(folds: List[dict]) -> List[dict]:
             row[f"val_{m}"] = float(np.mean([f["val"][m] for f in fs if f.get("val")])) if any(f.get("val") for f in fs) else None
             row[f"slide_mean_{m}"] = float(np.nanmean([f["test_slide_mean"][m] for f in fs if f["test_slide_mean"].get(m) is not None])) \
                 if any(f["test_slide_mean"].get(m) is not None for f in fs) else None
+            row[f"sd_{m}"] = float(np.std(vals, ddof=1)) if len(vals) > 1 else None
+            sm = [f["test_slide_mean"][m] for f in fs if f["test_slide_mean"].get(m) is not None]
+            row[f"sd_slide_mean_{m}"] = float(np.std(sm, ddof=1)) if len(sm) > 1 else None
+            row[f"ci_{m}"] = list(bootstrap_ci(_donor_values(fs, m)))
         lo, hi = bootstrap_ci(_donor_values(fs, "macro_f1_present"))
         row["ci_lo"], row["ci_hi"] = lo, hi
         row["n_donors"] = len(_donor_values(fs, "macro_f1_present"))
@@ -100,9 +107,78 @@ def summarize_classify(folds: List[dict]) -> List[dict]:
     return rows
 
 
-def compact_fold(f: dict) -> dict:
+def train_counts(f: dict, per_slide: Dict[str, Dict[str, int]], min_per_class: int = 1) -> Dict[str, int]:
+    """Training cells per class of a fold: the manifest's class counts over its train slides (classified cells, the
+    fold's classes); a Stage-3 subset (frac < 1) keeps max(min_per_class, round(frac * n)) of each class."""
+    tr = (f.get("fold") or {}).get("train") or []
+    n = {c: int(sum(per_slide.get(s, {}).get(c, 0) for s in tr)) for c in f.get("classes") or []}
+    frac = f.get("frac")
+    if frac is not None and frac < 1:
+        n = {c: min(v, max(min_per_class, int(round(frac * v)))) for c, v in n.items()}
+    return n
+
+
+def _donor_means(fs: List[dict], metric: str, cohort: Optional[str] = None) -> Dict[str, float]:
+    """(cohort, donor) -> mean over that donor's test slides of the per-slide metric."""
+    by: Dict[tuple, List[float]] = defaultdict(list)
+    for f in fs:
+        for s in f.get("test_slides", []):
+            if s.get(metric) is not None and (cohort is None or s["cohort"] == cohort):
+                by[(s["cohort"], s["donor"])].append(s[metric])
+    return {k: float(np.mean(v)) for k, v in by.items()}
+
+
+def _paired(a: Dict[tuple, float], b: Dict[tuple, float]) -> dict:
+    keys = sorted(set(a) & set(b))
+    d = [a[k] - b[k] for k in keys]
+    lo, hi = bootstrap_ci(d)
+    return {"diff": float(np.mean(d)) if d else None, "diff_ci": [lo, hi], "n_donors": len(keys),
+            "a": float(np.mean([a[k] for k in keys])) if keys else None,
+            "b": float(np.mean([b[k] for k in keys])) if keys else None}
+
+
+def transfer(folds: List[dict], metrics=SCALARS) -> List[dict]:
+    """Stage-1 cross-cohort transfer per (metric, model, readout, held-out cohort C), on the same test donors:
+      kind "within_minus_cross": within-cohort (leave-one-donor-out in C) - cross-cohort (trained on the other
+        cohorts, tested on C)
+      kind "cross_minus_best_single": cross-cohort - the best single training cohort T for C (single:T tested on C;
+        best = highest mean over C's donors, picked on test)
+    Values: per donor, mean of its slides' per-slide metric (the label spaces differ: within = the classes of the
+    fold's train donors, cross = the classes shared by train and test cohorts); mean and bootstrap CI over donors."""
+    g: Dict[tuple, List[dict]] = defaultdict(list)
+    for f in folds:
+        if f["stage"] == "1" and f.get("variant") == "native" and f.get("frac") is None:
+            g[(f["scheme"], f["model"], f["readout"])].append(f)
+    out = []
+    for (scheme, m, r), fs in g.items():
+        if scheme != "cross_loco":
+            continue
+        within, single = g.get(("within", m, r), []), g.get(("single_cohort", m, r), [])
+        held = sorted({c for f in fs for c in (f["fold"].get("test_cohorts") or [])})
+        for metric in metrics:
+            for c in held:
+                cross = _donor_means([f for f in fs if c in (f["fold"].get("test_cohorts") or [])], metric, c)
+                w = _donor_means([f for f in within if f["task"] == f"within:{c}"], metric, c)
+                if w:
+                    out.append({"kind": "within_minus_cross", "metric": metric, "model": m, "readout": r, "cohort": c,
+                                **_paired(w, cross)})
+                cands = {}
+                for f in single:
+                    t = f["task"].split(":", 1)[1]
+                    if t != c:
+                        d = _donor_means([f], metric, c)
+                        if d:
+                            cands[t] = d
+                if cands:
+                    best = max(cands, key=lambda t: np.mean(list(cands[t].values())))
+                    out.append({"kind": "cross_minus_best_single", "metric": metric, "model": m, "readout": r,
+                                "cohort": c, "best_single": best, **_paired(cross, cands[best])})
+    return out
+
+
+def compact_fold(f: dict, train_n: Optional[Dict[str, int]] = None) -> dict:
     """What the site needs from a fold record (per-slide confusion matrices dropped)."""
-    return {
+    return {"train_counts": train_n or {},
         **{k: f.get(k) for k in KEYS}, "fold_key": f["fold"]["key"], "note": f["fold"].get("note", ""),
         "test_cohorts": f["fold"].get("test_cohorts"), "classes": f["classes"], "n": f["n"], "dropped": f["dropped"],
         "best_trial": f["best_trial"], "selected_epoch": f.get("selected_epoch"),
@@ -139,8 +215,13 @@ def summarize_genexp(recs: List[dict]) -> List[dict]:
 
 
 def collect(cfg: BenchConfig) -> dict:
+    from bench.utils import read_json
     folds = classify_folds(cfg)
     gx = genexp_folds(cfg)
-    return {"classify_summary": summarize_classify(folds), "classify_folds": [compact_fold(f) for f in folds],
+    per_slide = read_json(cfg.root / "manifest" / "class_counts_by_slide.json", {}) or {}
+    mpc = cfg.stage3.min_per_class
+    return {"classify_summary": summarize_classify(folds),
+            "classify_folds": [compact_fold(f, train_counts(f, per_slide, mpc)) for f in folds],
+            "transfer": transfer(folds),
             "genexp_summary": summarize_genexp(gx),
             "genexp_folds": [{k: r[k] for k in ("set", "model", "readout", "fold", "test", "n_genes")} for r in gx]}

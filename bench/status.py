@@ -46,6 +46,10 @@ def planned_jobs(cfg: BenchConfig, models: Optional[List[str]] = None, stages: O
         if cfg.stage2.multicell.tile_px:
             jobs += safe(planner.plan_jobs, cfg, "2b", m, slides)
         jobs += safe(probe.plan_jobs, cfg, "2", m, slides)
+        if cfg.stage2.nucleus_fov_px:
+            from bench.data import nuclei
+            from bench.data.inspect import load_inspect
+            jobs += safe(lambda: nuclei.plan_jobs(cfg, slides, load_inspect(cfg)))
     if "3" in stages and cfg.gate1.chosen.model:
         jobs += safe(probe.plan_jobs, cfg, "3", [cfg.gate1.chosen.model], slides)
     return jobs
