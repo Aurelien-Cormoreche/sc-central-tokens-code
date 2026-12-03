@@ -93,3 +93,10 @@ def test_summary_has_ci_and_sd_for_every_metric():
     for m in SCALARS:
         assert len(r[f"ci_{m}"]) == 2 and r[f"sd_{m}"] == pytest.approx(0.1414, abs=1e-3)   # folds 0.8, 0.6
     assert r["ci_lo"] == r["ci_macro_f1_present"][0]
+
+
+def test_donor_cms_sum_each_donors_slides():
+    from bench.report.collect import donor_cms
+    f = _fold("cross_loco", "cross:A", [_slide("A", "a2", 1.0, 0, cm=[[6, 0], [1, 4]]), _slide("A", "a2", 1.0, 1, cm=[[4, 0], [0, 6]]),
+                                        _slide("A", "a1", 0.7, cm=X_A1)], test_cohorts=["A"])
+    assert donor_cms(f) == [{"cohort": "A", "donor": "a1", "cm": X_A1}, {"cohort": "A", "donor": "a2", "cm": [[10, 0], [1, 10]]}]

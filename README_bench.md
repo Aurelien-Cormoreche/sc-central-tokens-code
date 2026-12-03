@@ -221,6 +221,12 @@ hardware and model revisions.
     both label spaces), over those classes; per donor = its slides' confusion matrices summed; CI over donors. Best
     single = the cohort with the lowest cross − single on its shared classes (picked on test), not the highest
     score (scores over different class sets are not comparable).
+  - Site, Compare page: pick two settings (model · readout · input/extraction/probe; Stage-3 seeds pooled) within one
+    scheme and the tasks to compare on (a result's detail view opens it with that result as A; the URL keeps the
+    selection). Folds are paired by (task, fold, seed) and donors inside them. Shown: A − B in the chosen metric per
+    task and over tasks (mean over tasks), per cell type F1 (with every fold), and the row-normalised confusion
+    matrices summed over the paired folds (A − B in percentage points, or A / B). CIs: paired bootstrap over test
+    donors, from the per-donor confusion matrices `bench report` stores (`donor_cm`; older reports: over folds).
 - **Gene expression.** DeepSpot DeepCell, with the template's fixed hyperparameters and early stopping on the
   val donor; the best epoch is restored.
   - Training uses the 300 HVGs of the training donors.

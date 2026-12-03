@@ -66,6 +66,18 @@ td.hm:hover, td.hm:focus { outline: 2px solid var(--ink); outline-offset: -2px; 
 .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; }
 .grid3 { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr)); gap: 8px 24px; }
 .grid3 h4 { margin: 8px 0 2px; font-size: 13px; }
+.cmp { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); gap: 12px; margin: 8px 0; }
+.cmpbox { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+.cmpbox .filters { margin: 8px 0 0; }
+.chip { display: inline-flex; align-items: center; gap: 4px; font-weight: 700; margin-right: 6px; }
+.chip i, .legend .chip i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin: 0; }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin: 8px 0 0; }
+.chips .cap { color: var(--ink-2); font-size: 12px; margin-right: 4px; }
+.chips button[aria-pressed="true"] { background: var(--ink); color: var(--surface); border-color: var(--ink); }
+td.dv { min-width: 60px; text-align: center; border: 2px solid var(--surface); border-radius: 4px; }
+td.dv.diag { box-shadow: inset 0 0 0 2px var(--ink-2); }
+.headline { margin: 4px 0 10px; }
+.headline b { font-size: 20px; font-variant-numeric: tabular-nums; }
 details > summary { cursor: pointer; color: var(--ink-2); margin: 8px 0; font-size: 13px; }
 .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--ink-2); margin: 4px 0; }
 .legend i { display: inline-block; width: 12px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 6px; }
@@ -97,7 +109,7 @@ const M = D.meta || {};
 const METRICS = ["macro_f1_present", "balanced_accuracy", "accuracy", "macro_f1", "weighted_f1", "slide_mean_macro_f1_present"];
 const MLABEL = {macro_f1_present: "macro F1 (present classes)", balanced_accuracy: "balanced accuracy", accuracy: "accuracy",
   macro_f1: "macro F1 (all classes)", weighted_f1: "weighted F1", slide_mean_macro_f1_present: "macro F1, mean over slides"};
-const PAGES = [["overview", "Overview"], ["stage1", "Stage 1"], ["stage2", "Stage 2"], ["stage3", "Stage 3"], ["status", "Run status"]];
+const PAGES = [["overview", "Overview"], ["stage1", "Stage 1"], ["stage2", "Stage 2"], ["stage3", "Stage 3"], ["compare", "Compare"], ["status", "Run status"]];
 const SEQ = ["#cde2fb", "#b7d3f6", "#9ec5f4", "#86b6ef", "#6da7ec", "#5598e7", "#3987e5", "#2a78d6", "#256abf", "#1c5cab", "#184f95", "#104281", "#0d366b"];
 
 // ── helpers ──
@@ -219,9 +231,9 @@ const ciOf = (r, m) => { const c = r["ci_" + m] || (m === "macro_f1_present" ? [
 const sdOf = (r, m) => r["sd_" + m] ?? null;
 // horizontal dot plot, one row per group, one dot (+ CI bar) per series; a zero line when the range spans 0
 // items: [{group, series, v, lo, hi, tip}]; series: [{key, name, color}]
-function dotPlot(items, groups, series, {xLabel = "", width = 360, rowH = 26, domain = null, fmt = f3, legend = true} = {}) {
+function dotPlot(items, groups, series, {xLabel = "", width = 360, rowH = 26, domain = null, fmt = f3, legend = true, left = 80} = {}) {
   if (!items.length) return el("div", {class: "empty"}, "No results yet.");
-  const W = width, L = 80, R = 24, T = 6, B = 38, H = T + B + groups.length * rowH;
+  const W = width, L = left, R = 24, T = 6, B = 38, H = T + B + groups.length * rowH;
   const vals = domain || items.flatMap(d => [d.lo ?? d.v, d.hi ?? d.v]).filter(x => x != null);
   const {ticks, dec} = niceTicks(Math.min(0, ...vals), Math.max(0, ...vals));
   const x0 = ticks[0], x1 = ticks[ticks.length - 1];
@@ -335,7 +347,8 @@ function detail(filter, title) {
     return {cls: c, f1: mean(fs.map(f => f.test.per_class_f1[c]).filter(v => v != null)), support: fs.reduce((s, f) => s + (f.test.support[c] || 0), 0),
       train: tr.length ? mean(tr) : null, folds: fs.filter(f => f.test.per_class_f1[c] != null).length}; });
   const k = fs[0].classes.length, same = fs.every(f => f.classes.join() === fs[0].classes.join());
-  const parts = [el("p", {class: "sub"}, `${fs.length} fold(s). Per-class F1 = mean over folds; confusion = summed over folds (rows true, columns predicted).`)];
+  const parts = [el("p", {class: "sub"}, `${fs.length} fold(s). Per-class F1 = mean over folds; confusion = summed over folds (rows true, columns predicted). `,
+    el("button", {onclick: () => openCompare(fs[0]), title: "Open the comparator with this result as A"}, "Compare with another setting →"))];
   parts.push(el("h3", {}, "Training cells vs F1, per cell type"));
   parts.push(el("p", {class: "sub"}, "x: training cells of the type (mean over folds; manifest counts over the fold's training slides, Stage-3 subsets by the subset rule), log scale. y: test F1 of the type (mean over folds)."));
   parts.push(scatterLog(pcf.map(r => ({x: r.train, y: r.f1, label: r.cls,
@@ -625,10 +638,352 @@ function pageStatus() {
   return out;
 }
 
+// ── compare: two settings on the same folds ──
+// A setting = model · readout · run (stage, variant, probe, frac; Stage-3 seeds pooled). Folds are paired by (task, fold,
+// seed) and, inside a fold, by test donor. Task score = mean over its folds (as in the heatmaps), all tasks = mean over
+// tasks. CIs: paired bootstrap over test donors (stratified by fold when every fold of a task has >= 2 donors, else by
+// task); donor-level confusion matrices from collect.donor_cms, the fold's pooled one in older reports.
+const SCAL = ["macro_f1_present", "balanced_accuracy", "accuracy", "macro_f1", "weighted_f1"];
+const CMP = {scheme: null, metric: "macro_f1_present", a: null, b: null, tasks: null, view: "diff"};
+const CA = "var(--s1)", CB = "var(--s2)";
+const runKey = f => [f.stage, f.variant, f.probe || "linear", f.frac ?? ""].join("~");
+const setKey = f => [f.model, f.readout, runKey(f)].join("~");
+const fold3 = f => `${f.task}|${f.fold_key}|${f.seed ?? ""}`;
+function runLabel(run) {
+  const [stage, variant, probe, frac] = run.split("~");
+  if (stage === "3") return `Stage 3 · ${probe} probe · ${+(+frac * 100).toFixed(2)}% of training cells`;
+  if (stage === "1") return "Stage 1 · native input";
+  const m = variant.match(/^(fov|mc)0*(\d+)(?:_in(\d+))?$/);
+  if (!m) return `Stage ${stage} · ${variant}`;
+  return `${m[1] === "fov" ? `crop ${m[2]} px` : `multicell tile ${m[2]} px`}, ${m[3] ? `resized to ${m[3]} px` : `fed at ${m[2]} px`}`;
+}
+const setLabel = k => { const [m, r, ...run] = k.split("~"); return `${m} · ${r} · ${runLabel(run.join("~"))}`; };
+function runOrder(a, b) {
+  const p = k => { const [st, v, pr, fr] = k.split("~"); return [st, +((v.match(/\d+/) || [0])[0]), v.includes("_in") ? 1 : 0, pr, +fr || 0]; };
+  const x = p(a), y = p(b);
+  for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1;
+  return 0;
+}
+function cmpSettings(scheme) {
+  const m = new Map();
+  for (const f of CF) if (f.scheme === scheme) { const k = setKey(f); if (!m.has(k)) m.set(k, {key: k, model: f.model, readout: f.readout, run: runKey(f)}); }
+  return [...m.values()];
+}
+function cmpQuery() {
+  const q = new URLSearchParams({s: CMP.scheme, a: CMP.a, b: CMP.b, m: CMP.metric, v: CMP.view});
+  if (CMP.tasks) q.set("t", CMP.tasks.join(","));
+  return q.toString();
+}
+function cmpFromHash() {
+  const q = new URLSearchParams(location.hash.split("?")[1] || "");
+  if (!q.has("a")) return;
+  CMP.scheme = q.get("s"); CMP.a = q.get("a"); CMP.b = q.get("b");
+  CMP.metric = SCAL.includes(q.get("m")) ? q.get("m") : CMP.metric; CMP.view = q.get("v") || CMP.view;
+  CMP.tasks = q.get("t") ? q.get("t").split(",") : null;
+}
+function cmpGo() { history.replaceState(null, "", "#compare?" + cmpQuery()); render(); }
+function openCompare(f) {   // from a result's detail view: that setting as A
+  Object.assign(CMP, {scheme: f.scheme, a: setKey(f), b: null, tasks: [f.task]});
+  closeModal();
+  location.hash = "#compare?" + cmpQuery();
+}
+const chip = (name, color) => el("span", {class: "chip"}, el("i", {style: `background:${color}`}), name);
+
+// metrics of a confusion matrix (flat K x K, rows true) over the fold's label space `lab` (class indices); the trainer's
+// definitions. f1[k] = NaN unless k is in `lab` and has test cells.
+function cmStats(cm, K, lab) {
+  const tp = new Float64Array(K), sup = new Float64Array(K), pred = new Float64Array(K);
+  for (let i = 0; i < K; i++) for (let j = 0; j < K; j++) { const v = cm[i * K + j]; if (!v) continue; sup[i] += v; pred[j] += v; if (i === j) tp[i] = v; }
+  const f1 = new Float64Array(K).fill(NaN);
+  let n = 0, t = 0, mp = 0, np = 0, mf = 0, ba = 0, w = 0;
+  for (const c of lab) {
+    const d = sup[c] + pred[c], f = d > 0 ? 2 * tp[c] / d : 0;
+    mf += f; n += sup[c]; t += tp[c]; w += f * sup[c];
+    if (sup[c] > 0) { f1[c] = f; mp += f; np++; ba += tp[c] / sup[c]; }
+  }
+  return {f1, sup, m: {macro_f1_present: np ? mp / np : null, macro_f1: lab.length ? mf / lab.length : null,
+    balanced_accuracy: np ? ba / np : null, accuracy: n ? t / n : null, weighted_f1: n ? w / n : null}};
+}
+// evaluate every pair with unit multiplicities w (null = all 1): per task and overall, for `metric` and per-class F1
+function cmpEval(P, K, tasks, w, metric) {
+  const per = [];
+  P.forEach((p, pi) => {
+    let n = 0; const A = new Float64Array(K * K), B = new Float64Array(K * K);
+    p.units.forEach((u, ui) => { const m = w ? w[pi][ui] : 1; if (!m) return; n += m;
+      for (let i = 0; i < K * K; i++) { A[i] += m * u.a[i]; B[i] += m * u.b[i]; } });
+    if (n) per.push({p, sa: cmStats(A, K, p.labA), sb: cmStats(B, K, p.labB), A, B});
+  });
+  const out = {per, task: {}, clsTask: {}, cls: {}, all: null};
+  for (const t of tasks) {
+    const ps = per.filter(x => x.p.task === t);
+    const both = ps.filter(x => x.sa.m[metric] != null && x.sb.m[metric] != null);
+    if (both.length) out.task[t] = {a: mean(both.map(x => x.sa.m[metric])), b: mean(both.map(x => x.sb.m[metric])),
+      d: mean(both.map(x => x.sa.m[metric] - x.sb.m[metric])), n: both.length, wins: both.filter(x => x.sa.m[metric] > x.sb.m[metric]).length};
+    const c = {};
+    for (let k = 0; k < K; k++) { const v = ps.filter(x => !isNaN(x.sa.f1[k]) && !isNaN(x.sb.f1[k]));
+      if (v.length) c[k] = {a: mean(v.map(x => x.sa.f1[k])), b: mean(v.map(x => x.sb.f1[k])), d: mean(v.map(x => x.sa.f1[k] - x.sb.f1[k])), n: v.length}; }
+    out.clsTask[t] = c;
+  }
+  const ts = Object.values(out.task);
+  if (ts.length) out.all = {a: mean(ts.map(x => x.a)), b: mean(ts.map(x => x.b)), d: mean(ts.map(x => x.d)),
+    n: ts.reduce((s, x) => s + x.n, 0), wins: ts.reduce((s, x) => s + x.wins, 0)};
+  for (let k = 0; k < K; k++) { const v = tasks.map(t => (out.clsTask[t] || {})[k]).filter(Boolean);
+    if (v.length) out.cls[k] = {a: mean(v.map(x => x.a)), b: mean(v.map(x => x.b)), d: mean(v.map(x => x.d)), n: v.reduce((s, x) => s + x.n, 0)}; }
+  return out;
+}
+function rng(seed) { let a = seed >>> 0; return () => { a = (a + 0x6D2B79F5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+const bootCI = a => { if (!a || a.length < 50) return null; const s = Float64Array.from(a).sort();
+  return [s[Math.round(0.025 * (s.length - 1))], s[Math.round(0.975 * (s.length - 1))]]; };
+let CMP_CACHE = {key: null, val: null};
+function cmpRun(pairs, tasks, metric) {
+  const key = [CMP.scheme, CMP.a, CMP.b, tasks.join(","), metric].join("|");
+  if (CMP_CACHE.key === key) return CMP_CACHE.val;
+  const U = uniq(pairs.flatMap(p => [...p.a.classes, ...p.b.classes])).sort(), K = U.length;
+  const idx = Object.fromEntries(U.map((c, i) => [c, i]));
+  const flat = (cm, cls) => { const o = new Float64Array(K * K);
+    cls.forEach((ci, i) => cls.forEach((cj, j) => { o[idx[ci] * K + idx[cj]] = ((cm || [])[i] || [])[j] || 0; })); return o; };
+  let byDonor = true;
+  const P = pairs.map(p => {
+    const da = p.a.donor_cm || [], db = p.b.donor_cm || [];
+    let units;
+    if (da.length && db.length) {
+      const mb = new Map(db.map(u => [u.cohort + "::" + u.donor, u.cm]));
+      units = da.filter(u => mb.has(u.cohort + "::" + u.donor)).map(u => ({a: flat(u.cm, p.a.classes), b: flat(mb.get(u.cohort + "::" + u.donor), p.b.classes)}));
+    } else { byDonor = false; units = [{a: flat(p.a.test.confusion_matrix, p.a.classes), b: flat(p.b.test.confusion_matrix, p.b.classes)}]; }
+    return {task: p.task, fold: p.a.fold_key + (p.a.seed != null ? ` · seed ${p.a.seed}` : ""), units,
+      labA: p.a.classes.map(c => idx[c]), labB: p.b.classes.map(c => idx[c]), train: p.a.train_counts || {}};
+  });
+  const point = cmpEval(P, K, tasks, null, metric);
+  // strata: the folds of a task when each has >= 2 donors, else the task's units pooled
+  const strata = [], nUnits = {};
+  for (const t of tasks) {
+    const ps = P.map((p, pi) => [p, pi]).filter(([p]) => p.task === t);
+    nUnits[t] = ps.reduce((s, [p]) => s + p.units.length, 0);
+    if (ps.length && ps.every(([p]) => p.units.length >= 2)) ps.forEach(([p, pi]) => strata.push(p.units.map((_, ui) => [pi, ui])));
+    else strata.push(ps.flatMap(([p, pi]) => p.units.map((_, ui) => [pi, ui])));
+  }
+  const NB = 400, rand = rng(0), boot = {task: {}, all: [], cls: {}, clsTask: {}};
+  for (let it = 0; it < NB; it++) {
+    const w = P.map(p => new Float64Array(p.units.length));
+    for (const us of strata) for (let i = 0; i < us.length; i++) { const [pi, ui] = us[Math.floor(rand() * us.length)]; w[pi][ui]++; }
+    const e = cmpEval(P, K, tasks, w, metric);
+    for (const t in e.task) (boot.task[t] = boot.task[t] || []).push(e.task[t].d);
+    if (e.all) boot.all.push(e.all.d);
+    for (const k in e.cls) (boot.cls[k] = boot.cls[k] || []).push(e.cls[k].d);
+    for (const t in e.clsTask) for (const k in e.clsTask[t]) { const o = boot.clsTask[t] = boot.clsTask[t] || {}; (o[k] = o[k] || []).push(e.clsTask[t][k].d); }
+  }
+  const ok = t => nUnits[t] >= 2, allOk = tasks.every(ok);
+  const val = {U, K, P, point, byDonor, nUnits,
+    ci: {task: Object.fromEntries(tasks.map(t => [t, ok(t) ? bootCI(boot.task[t]) : null])), all: allOk ? bootCI(boot.all) : null,
+      cls: Object.fromEntries(Object.keys(point.cls).map(k => [k, allOk ? bootCI(boot.cls[k]) : null])),
+      clsTask: Object.fromEntries(tasks.map(t => [t, Object.fromEntries(Object.keys((point.clsTask[t] || {})).map(k => [k, ok(t) ? bootCI((boot.clsTask[t] || {})[k]) : null]))]))}};
+  CMP_CACHE = {key, val};
+  return val;
+}
+
+// diverging cell: v > 0 favours A when `aGood`, else B; intensity |v| / mx; the midpoint is the surface colour
+function divStyle(v, mx, favoursA) {
+  if (v == null || !isFinite(v)) return "";
+  const t = Math.min(1, Math.abs(v) / mx); if (t < 0.03) return "";
+  const p = Math.round(12 + 76 * t);
+  return `background:color-mix(in srgb, ${favoursA ? CA : CB} ${p}%, var(--surface));color:${p > 58 ? "#fff" : "var(--ink)"}`;
+}
+const sgn3 = v => v == null || !isFinite(v) ? "–" : (v > 0 ? "+" : "") + f3(v);
+const pp = v => v == null ? "–" : (v > 0 ? "+" : "") + (100 * v).toFixed(1);
+function divGrid(rowKeys, colKeys, get, {name, rowLabel = k => k, colLabel = k => k, corner = ""} = {}) {
+  // get(r, c) -> {v, text, favoursA, diag, tip: [nodes], csv: {...}}
+  let mx = 1e-9; rowKeys.forEach(r => colKeys.forEach(c => { const g = get(r, c); if (g && g.v != null && isFinite(g.v)) mx = Math.max(mx, Math.abs(g.v)); }));
+  const head = el("tr", {}, el("th", {class: "l"}, corner), colKeys.map(c => el("th", {}, colLabel(c))));
+  const flat = [];
+  const body = rowKeys.map(r => el("tr", {}, el("td", {class: "l"}, rowLabel(r)), colKeys.map(c => {
+    const g = get(r, c) || {};
+    if (g.csv) flat.push(g.csv);
+    const td = el("td", {class: "dv" + (g.diag ? " diag" : ""), tabindex: 0, style: divStyle(g.v, mx, g.favoursA)}, g.text ?? "–");
+    if (g.tip) { const show = e => tip(e, g.tip); td.addEventListener("pointermove", show); td.addEventListener("pointerleave", untip);
+      td.addEventListener("focus", () => { const b = td.getBoundingClientRect(); show({clientX: b.right, clientY: b.top}); }); td.addEventListener("blur", untip); }
+    return td; })));
+  const keys = flat.length ? Object.keys(flat[0]).map(k => ({key: k})) : [];
+  return el("div", {}, el("div", {class: "tools"}, el("span", {class: "cap"}, ""),
+      el("button", {onclick: () => download(name + ".csv", csv(keys, flat))}, "CSV")),
+    el("div", {class: "tablewrap"}, el("table", {}, el("thead", {}, head), el("tbody", {}, body))));
+}
+// per-class differences: mean (dot, filled when the CI excludes 0) with CI, one faint ring per fold
+function diffChart(rows, {xLabel = "", width = 700, rowH = 30} = {}) {
+  if (!rows.length) return el("div", {class: "empty"}, "No cell type is scored by both settings.");
+  const W = width, L = 130, R = 64, T = 8, B = 56, H = T + B + rows.length * rowH;
+  const vals = rows.flatMap(r => [r.v, ...(r.ci || []), ...r.folds.map(f => f.v)]).filter(v => v != null && isFinite(v));
+  let lo = Math.min(0, ...vals), hi = Math.max(0, ...vals);
+  if (hi - lo < 0.02) { lo -= 0.01; hi += 0.01; }
+  const {ticks, dec} = niceTicks(lo, hi);
+  const x0 = ticks[0], x1 = ticks[ticks.length - 1], X = v => L + (v - x0) / (x1 - x0) * (W - L - R);
+  const svg = svgEl("svg", {viewBox: `0 0 ${W} ${H}`, width: "100%", style: `max-width:${W}px;display:block`, role: "img", "aria-label": xLabel});
+  const txt = (x, y, s, anchor, style = "") => { const t = svgEl("text", {x, y, "text-anchor": anchor, style}); t.textContent = s; svg.append(t); return t; };
+  ticks.forEach(v => { const z = Math.abs(v) < 1e-12;
+    svg.append(svgEl("line", {x1: X(v), x2: X(v), y1: T, y2: H - B, stroke: z ? "var(--axis)" : "var(--grid)", "stroke-width": z ? 1.5 : 1}));
+    txt(X(v), H - B + 16, (v > 1e-12 ? "+" : "") + v.toFixed(dec), "middle"); });
+  txt((L + W - R) / 2, H - B + 32, xLabel, "middle");
+  svg.append(svgEl("circle", {cx: L + 4, cy: H - 9, r: 4, fill: CB})); txt(L + 12, H - 5, "B better", "start", "fill:var(--ink-2)");
+  svg.append(svgEl("circle", {cx: W - R - 4, cy: H - 9, r: 4, fill: CA})); txt(W - R - 12, H - 5, "A better", "end", "fill:var(--ink-2)");
+  rows.forEach((r, i) => {
+    const yc = T + (i + 0.5) * rowH;
+    txt(L - 10, yc + 4, r.label, "end", "fill:var(--ink-2)");
+    r.folds.forEach((f, j) => {
+      const y = yc + (((j * 0.618034) % 1) - 0.5) * rowH * 0.55;
+      svg.append(svgEl("circle", {cx: X(f.v), cy: y, r: 2.5, fill: "none", stroke: "var(--muted)", "stroke-width": 1}));
+      const hit = svgEl("circle", {cx: X(f.v), cy: y, r: 5, fill: "transparent"});
+      hit.addEventListener("pointermove", e => tip(e, f.tip)); hit.addEventListener("pointerleave", untip); svg.append(hit);
+    });
+    const col = r.v >= 0 ? CA : CB, sig = r.ci && (r.ci[0] > 0 || r.ci[1] < 0);
+    if (r.ci) svg.append(svgEl("line", {x1: X(r.ci[0]), x2: X(r.ci[1]), y1: yc, y2: yc, stroke: col, "stroke-width": 2.5, "stroke-linecap": "round"}));
+    svg.append(svgEl("circle", {cx: X(r.v), cy: yc, r: 5.5, fill: sig ? col : "var(--surface)", stroke: col, "stroke-width": 2}));
+    txt(W - R + 8, yc + 4, sgn3(r.v), "start", "fill:var(--ink-2)");
+    const hit = svgEl("circle", {cx: X(r.v), cy: yc, r: 10, fill: "transparent"});
+    hit.addEventListener("pointermove", e => tip(e, r.tip)); hit.addEventListener("pointerleave", untip); svg.append(hit);
+  });
+  return svg;
+}
+function settingPicker(name, color, cur, all, onpick) {
+  const models = uniq(all.map(s => s.model)).sort();
+  const rds = uniq(all.filter(s => s.model === cur.model).map(s => s.readout)).sort();
+  const runs = all.filter(s => s.model === cur.model && s.readout === cur.readout).map(s => s.run).sort(runOrder);
+  const pick = (model, readout, run) => { const c = all.filter(s => s.model === model), r = c.filter(s => s.readout === readout), pool = r.length ? r : c;
+    onpick((pool.find(s => s.run === run) || pool.find(s => s.run.startsWith("1~")) || pool[0]).key); };
+  return el("div", {class: "cmpbox"}, el("div", {}, chip(name, color), el("b", {}, setLabel(cur.key))),
+    el("div", {class: "filters"}, select("model", models, cur.model, v => pick(v, cur.readout, cur.run)),
+      select("readout", rds, cur.readout, v => pick(cur.model, v, cur.run)),
+      select("input / extraction / probe", runs.map(r => [r, runLabel(r)]), cur.run, v => pick(cur.model, cur.readout, v))));
+}
+function pageCompare() {
+  cmpFromHash();
+  const order = ["within", "cross_loco", "single_cohort"];
+  const schemes = uniq(CF.map(f => f.scheme)).sort((a, b) => order.indexOf(a) - order.indexOf(b));
+  if (!schemes.length) return [el("section", {class: "card"}, el("div", {class: "empty"}, "No classification results yet."))];
+  if (!schemes.includes(CMP.scheme)) CMP.scheme = schemes.includes("within") ? "within" : schemes[0];
+  const all = cmpSettings(CMP.scheme);
+  const g = (M.gate1 || {}).chosen || {}, s1 = all.filter(s => s.run.startsWith("1~"));
+  let A = all.find(s => s.key === CMP.a);
+  if (!A) A = s1.find(s => s.model === g.model && s.readout === g.readout) || s1[0] || all[0];
+  let B = all.find(s => s.key === CMP.b);
+  if (!B) B = all.find(s => s.model === A.model && s.run === A.run && s.readout !== A.readout)
+    || all.find(s => s.readout === A.readout && s.run === A.run && s.model !== A.model) || all.find(s => s.key !== A.key) || A;
+  CMP.a = A.key; CMP.b = B.key;
+  const fa = CF.filter(f => f.scheme === CMP.scheme && setKey(f) === A.key), fb = CF.filter(f => f.scheme === CMP.scheme && setKey(f) === B.key);
+  const mb = new Map(fb.map(f => [fold3(f), f])), ida = new Set(fa.map(fold3));
+  const tasks = uniq(fa.filter(f => mb.has(fold3(f))).map(f => f.task)).sort();
+  CMP.tasks = CMP.tasks && CMP.tasks.some(t => tasks.includes(t)) ? CMP.tasks.filter(t => tasks.includes(t)) : tasks;
+  history.replaceState(null, "", "#compare?" + cmpQuery());
+  const ml = MLABEL[CMP.metric];
+  const out = [];
+  const taskChips = el("div", {class: "chips"}, el("span", {class: "cap"}, "tasks"),
+    tasks.map(t => el("button", {"aria-pressed": CMP.tasks.includes(t) ? "true" : "false", onclick: () => {
+      CMP.tasks = CMP.tasks.includes(t) ? (CMP.tasks.length > 1 ? CMP.tasks.filter(x => x !== t) : CMP.tasks) : [...CMP.tasks, t].sort(); cmpGo(); }}, taskLabel(t))),
+    tasks.length > 1 ? el("button", {onclick: () => { CMP.tasks = tasks; cmpGo(); }}, "all") : "");
+  out.push(el("section", {class: "card"}, el("h2", {}, "Compare two settings"),
+    el("p", {class: "sub"}, "Pick two settings and the tasks to compare them on. Both are scored on the same folds and test donors; A − B > 0 means A is better. Every result's detail view (click a heatmap cell) also opens here with that result as A."),
+    el("div", {class: "filters"},
+      select("setting", schemes.map(s => [s, {within: "within-cohort", cross_loco: "cross-cohort (leave one cohort out)", single_cohort: "single cohort → others"}[s] || s]), CMP.scheme,
+        v => { CMP.scheme = v; CMP.tasks = null; cmpGo(); }),
+      select("metric", SCAL.map(m => [m, MLABEL[m]]), CMP.metric, v => { CMP.metric = v; cmpGo(); }),
+      el("label", {}, " ", el("button", {onclick: () => { [CMP.a, CMP.b] = [CMP.b, CMP.a]; cmpGo(); }, title: "Swap A and B"}, "swap A ⇄ B"))),
+    el("div", {class: "cmp"}, settingPicker("A", CA, A, all, k => { CMP.a = k; cmpGo(); }), settingPicker("B", CB, B, all, k => { CMP.b = k; cmpGo(); })),
+    tasks.length ? taskChips : el("div", {class: "empty"}, "A and B share no fold in this setting: pick another pair.")));
+  if (A.key === B.key) { out.push(el("section", {class: "card"}, el("div", {class: "empty"}, "A and B are the same setting."))); return out; }
+  if (!tasks.length) return out;
+
+  const sel = CMP.tasks;
+  const pairs = fa.filter(f => sel.includes(f.task) && mb.has(fold3(f))).map(f => ({task: f.task, a: f, b: mb.get(fold3(f))}));
+  const onlyA = fa.filter(f => sel.includes(f.task) && !mb.has(fold3(f))).length, onlyB = fb.filter(f => sel.includes(f.task) && !ida.has(fold3(f))).length;
+  const R = cmpRun(pairs, sel, CMP.metric), pt = R.point;
+  const ciTxt = c => c ? `95% CI ${sgn3(c[0])} to ${sgn3(c[1])}` : "no CI (one donor or fold)";
+  const nDon = sel.reduce((s, t) => s + (R.nUnits[t] || 0), 0);
+  const how = R.byDonor ? `95% bootstrap CI over test donors (${nDon}), paired` :
+    "95% bootstrap CI over folds (this report has no per-donor confusion matrices: rerun bench report for CIs over donors)";
+  const allRow = pt.all;
+
+  // 1. overall
+  const trows = sel.filter(t => pt.task[t]).map(t => ({task: taskLabel(t), a: pt.task[t].a, b: pt.task[t].b, d: pt.task[t].d, ci: R.ci.task[t],
+    n: pt.task[t].n, units: R.nUnits[t], wins: pt.task[t].wins}));
+  if (sel.length > 1 && allRow) trows.push({task: "all selected (mean over tasks)", a: allRow.a, b: allRow.b, d: allRow.d, ci: R.ci.all, n: allRow.n, units: nDon, wins: allRow.wins});
+  const head = allRow ? el("p", {class: "headline"}, chip("A", CA), "− ", chip("B", CB), " = ", el("b", {}, sgn3(allRow.d)), ` ${ml} · ${ciTxt(R.ci.all)} · A better in ${allRow.wins} of ${allRow.n} folds`) : "";
+  out.push(el("section", {class: "card"}, el("h2", {}, `Overall, ${ml}`),
+    el("p", {class: "sub"}, `Paired on ${pairs.length} fold(s)${onlyA || onlyB ? ` (left out: ${onlyA} fold(s) only A has, ${onlyB} only B has)` : ""}. Task score = mean over its folds, as in the heatmaps; ${how}.`),
+    head,
+    sel.length > 1 ? dotPlot(trows.map(r => ({group: r.task, series: "d", v: r.d, lo: r.ci ? r.ci[0] : null, hi: r.ci ? r.ci[1] : null,
+      tip: `A ${f3(r.a)} · B ${f3(r.b)} · A better in ${r.wins}/${r.n} folds`})), trows.map(r => r.task), [{key: "d", name: "A − B", color: "var(--ink-2)"}],
+      {xLabel: `A − B, ${ml}`, width: 560, left: 190, legend: false}) : "",
+    table([{key: "task", cls: "l"}, {key: "a", label: "A", fmt: f3}, {key: "b", label: "B", fmt: f3}, {key: "d", label: "A − B", fmt: sgn3},
+      {key: "lo", label: "CI low", fmt: sgn3, csv: r => r.ci ? r.ci[0] : ""}, {key: "hi", label: "CI high", fmt: sgn3, csv: r => r.ci ? r.ci[1] : ""},
+      {key: "n", label: "folds"}, {key: "units", label: R.byDonor ? "test donors" : "units"}, {key: "wins", label: "A better (folds)"}],
+      trows.map(r => ({...r, lo: r.ci ? r.ci[0] : null, hi: r.ci ? r.ci[1] : null})), {name: "compare_overall"})));
+
+  // 2. per cell type F1
+  const U = R.U, K = R.K;
+  const tcells = k => pt.per.reduce((s, x) => s + x.sa.sup[k], 0);
+  const trainOf = k => mean(R.P.map(p => p.train[U[k]]).filter(v => v != null));
+  const crow = Object.keys(pt.cls).map(Number).map(k => {
+    const c = pt.cls[k], ci = R.ci.cls[k];
+    const folds = pt.per.filter(x => !isNaN(x.sa.f1[k]) && !isNaN(x.sb.f1[k])).map(x => ({v: x.sa.f1[k] - x.sb.f1[k],
+      tip: [el("div", {}, el("b", {}, sgn3(x.sa.f1[k] - x.sb.f1[k])), ` ${U[k]}`), el("div", {}, `${taskLabel(x.p.task)} · ${x.p.fold}`),
+        el("div", {}, `A ${f3(x.sa.f1[k])} · B ${f3(x.sb.f1[k])} · ${x.sa.sup[k].toLocaleString()} test cells`)]}));
+    return {cls: U[k], k, a: c.a, b: c.b, d: c.d, ci, n: c.n, cells: tcells(k), train: trainOf(k), folds};
+  }).sort((x, y) => y.d - x.d);
+  const anyTrain = crow.some(r => r.train != null);
+  out.push(el("section", {class: "card"}, el("h2", {}, "F1 per cell type"),
+    el("p", {class: "sub"}, `A − B in each cell type's F1 (mean over the folds where both settings score it, then over tasks). Dot filled = its ${R.byDonor ? "95% CI over donors" : "95% CI"} excludes 0; rings = single folds (hover for the fold).`),
+    el("div", {class: "legend"}, el("span", {}, chip("A", CA), setLabel(A.key)), el("span", {}, chip("B", CB), setLabel(B.key))),
+    diffChart(crow.map(r => ({label: r.cls, v: r.d, ci: r.ci, folds: r.folds,
+      tip: [el("div", {}, el("b", {}, sgn3(r.d)), ` ${r.cls}`), el("div", {}, `A ${f3(r.a)} · B ${f3(r.b)}`), el("div", {}, ciTxt(r.ci)),
+        el("div", {}, `${r.n} fold(s) · ${r.cells.toLocaleString()} test cells${r.train != null ? ` · ${Math.round(r.train).toLocaleString()} training cells` : ""}`)]})),
+      {xLabel: "A − B, F1 of the cell type"}),
+    sel.length > 1 ? el("div", {}, el("h3", {}, "Per task"),
+      divGrid(crow.map(r => r.k), sel, (k, t) => { const c = (pt.clsTask[t] || {})[k]; if (!c) return {text: "–", csv: {class: U[k], task: t, a: "", b: "", diff: ""}};
+        const ci = (R.ci.clsTask[t] || {})[k];
+        return {v: c.d, text: sgn3(c.d), favoursA: c.d > 0, csv: {class: U[k], task: t, a: c.a, b: c.b, diff: c.d},
+          tip: [el("div", {}, el("b", {}, sgn3(c.d)), ` ${U[k]} · ${taskLabel(t)}`), el("div", {}, `A ${f3(c.a)} · B ${f3(c.b)} · ${c.n} fold(s)`), el("div", {}, ciTxt(ci))]}; },
+        {name: "compare_f1_per_task", rowLabel: k => U[k], colLabel: taskLabel, corner: "A − B"})) : "",
+    table([{key: "cls", label: "cell type", cls: "l"}, {key: "a", label: "A F1", fmt: f3}, {key: "b", label: "B F1", fmt: f3}, {key: "d", label: "A − B", fmt: sgn3},
+      {key: "lo", label: "CI low", fmt: sgn3}, {key: "hi", label: "CI high", fmt: sgn3}, {key: "n", label: "folds"},
+      {key: "cells", label: "test cells", fmt: v => v.toLocaleString()},
+      ...(anyTrain ? [{key: "train", label: "training cells (A, mean over folds)", fmt: v => v == null ? "–" : Math.round(v).toLocaleString()}] : [])],
+      crow.map(r => ({...r, lo: r.ci ? r.ci[0] : null, hi: r.ci ? r.ci[1] : null})), {name: "compare_per_class_f1"})));
+
+  // 3. confusion matrices, summed over the paired folds and row-normalised
+  const SA = new Float64Array(K * K), SB = new Float64Array(K * K);
+  pt.per.forEach(x => { for (let i = 0; i < K * K; i++) { SA[i] += x.A[i]; SB[i] += x.B[i]; } });
+  const rowSum = (Mx, i) => { let s = 0; for (let j = 0; j < K; j++) s += Mx[i * K + j]; return s; };
+  const rowsI = [...Array(K).keys()].filter(i => rowSum(SA, i) > 0 && rowSum(SB, i) > 0);
+  const colsI = [...Array(K).keys()].filter(j => R.P.some(p => p.labA.includes(j) || p.labB.includes(j)));
+  const views = [["diff", "A − B"], ["a", "A"], ["b", "B"]];
+  let grid;
+  if (CMP.view === "diff") {
+    grid = divGrid(rowsI, colsI, (i, j) => {
+      const na = rowSum(SA, i), nb = rowSum(SB, i), a = SA[i * K + j] / na, b = SB[i * K + j] / nb, d = a - b, diag = i === j;
+      const fav = diag ? d > 0 : d < 0;
+      return {v: d, diag, favoursA: fav, text: pp(d),
+        csv: {true_class: U[i], predicted: U[j], a_share: a, b_share: b, diff: d, a_cells: SA[i * K + j], b_cells: SB[i * K + j]},
+        tip: [el("div", {}, el("b", {}, `${pp(d)} pp`), ` true ${U[i]} → predicted ${U[j]}`),
+          el("div", {}, `A ${pct(a)}% (${SA[i * K + j].toLocaleString()} cells) · B ${pct(b)}% (${SB[i * K + j].toLocaleString()} cells)`),
+          Math.abs(d) >= 0.0005 ? el("div", {style: "color:var(--ink-2)"}, `${fav ? "A" : "B"} does better here (${diag ? "more of these cells correct" : "fewer of these errors"})`) : ""]};
+    }, {name: "compare_confusion_diff", rowLabel: i => `true ${U[i]}`, colLabel: j => `pred ${U[j]}`, corner: "pp of the true class"});
+  } else {
+    const Mx = CMP.view === "a" ? SA : SB;
+    grid = heatmap(rowsI.map(i => ({key: i, label: "true " + U[i]})), colsI.map(j => ({key: j, label: "pred " + U[j]})), (i, j) => {
+      const n = rowSum(Mx, i); return {v: n ? Mx[i * K + j] / n : null, n: `${Mx[i * K + j].toLocaleString()} cells`}; },
+      {name: "compare_confusion_" + CMP.view, fmt: v => (100 * v).toFixed(1) + "%", caption: `${CMP.view.toUpperCase()}: share of each true class`});
+  }
+  out.push(el("section", {class: "card"}, el("h2", {}, "Confusion matrices"),
+    el("p", {class: "sub"}, "Summed over the paired folds, rows = true class normalised to 100%. Difference view: A − B in percentage points of the true class's cells; outlined diagonal = correct. A cell takes the colour of the setting that does better there: more correct on the diagonal, fewer errors elsewhere."),
+    el("div", {class: "filters"}, select("show", views, CMP.view, v => { CMP.view = v; cmpGo(); })),
+    CMP.view === "diff" ? el("div", {class: "legend"}, el("span", {}, chip("A", CA), "does better"), el("span", {}, chip("B", CB), "does better")) : "",
+    grid));
+  return out;
+}
+
 function render() {
-  const page = (location.hash || "#overview").slice(1);
+  const page = (location.hash || "#overview").slice(1).split("?")[0];
   document.getElementById("nav").replaceChildren(...PAGES.map(([k, t]) => el("a", {href: "#" + k, class: k === page ? "on" : ""}, t)));
-  const fn = {overview: pageOverview, stage1: pageStage1, stage2: pageStage2, stage3: pageStage3, status: pageStatus}[page] || pageOverview;
+  const fn = {overview: pageOverview, stage1: pageStage1, stage2: pageStage2, stage3: pageStage3, compare: pageCompare, status: pageStatus}[page] || pageOverview;
   document.getElementById("main").replaceChildren(...fn());
   untip();
 }

@@ -228,9 +228,21 @@ def transfer(folds: List[dict], metrics=SCALARS) -> List[dict]:
     return out
 
 
+def donor_cms(f: dict) -> List[dict]:
+    """Per test donor of a fold: its slides' confusion matrices summed (rows true, columns predicted, the fold's
+    classes). The site's comparator resamples these for CIs over donors."""
+    out: Dict[tuple, np.ndarray] = {}
+    for s in f.get("test_slides", []):
+        if s.get("confusion_matrix") is not None:
+            k = (s["cohort"], s["donor"])
+            cm = np.asarray(s["confusion_matrix"], dtype=np.int64)
+            out[k] = out[k] + cm if k in out else cm
+    return [{"cohort": c, "donor": d, "cm": cm.tolist()} for (c, d), cm in sorted(out.items())]
+
+
 def compact_fold(f: dict, train_n: Optional[Dict[str, int]] = None) -> dict:
-    """What the site needs from a fold record (per-slide confusion matrices dropped)."""
-    return {"train_counts": train_n or {},
+    """What the site needs from a fold record (per-slide confusion matrices summed per donor)."""
+    return {"train_counts": train_n or {}, "donor_cm": donor_cms(f),
         **{k: f.get(k) for k in KEYS}, "fold_key": f["fold"]["key"], "note": f["fold"].get("note", ""),
         "test_cohorts": f["fold"].get("test_cohorts"), "classes": f["classes"], "n": f["n"], "dropped": f["dropped"],
         "best_trial": f["best_trial"], "selected_epoch": f.get("selected_epoch"),
