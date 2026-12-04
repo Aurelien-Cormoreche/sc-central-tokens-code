@@ -285,7 +285,10 @@ function scatterLog(points, {xLabel = "", yLabel = "", width = 520, height = 280
   return svg;
 }
 // series: [{name, color, points: [{x, y, lo?, hi?}], dash?}]; dodge = px between series at one x (keeps error bars apart)
-function lineChart(series, {xLog = 10, xFmt = String, yLabel = "", xLabel = "", height = 260, width = 640, bounded = true, dodge = 0} = {}) {
+// decades: x labels at powers of ten (log x with many points) instead of at every point;
+// curves: [{color, points: [{x, y}]}] drawn thin and dashed, without markers (fitted lines); xTip(x): hover header
+function lineChart(series, {xLog = 10, xFmt = String, yLabel = "", xLabel = "", height = 260, width = 640, bounded = true, dodge = 0,
+                            decades = false, curves = [], xTip = null} = {}) {
   const W = width, H = height, L = 64, R = 16, T = 12, B = 40;
   const pts = series.flatMap(s => s.points);
   if (!pts.length) return el("div", {class: "empty"}, "No results yet.");
@@ -304,7 +307,14 @@ function lineChart(series, {xLog = 10, xFmt = String, yLabel = "", xLabel = "", 
     svg.append(svgEl("line", {x1: L, x2: W - R, y1: yy, y2: yy, stroke: "var(--grid)", "stroke-width": 1}));
     const t = svgEl("text", {x: L - 6, y: yy + 4, "text-anchor": "end"}); t.textContent = v.toFixed(dec); svg.append(t); });
   svg.append(svgEl("line", {x1: L, x2: W - R, y1: H - B, y2: H - B, stroke: "var(--axis)", "stroke-width": 1}));
-  xs.forEach(x => { const t = svgEl("text", {x: X(x), y: H - B + 16, "text-anchor": "middle"}); t.textContent = xFmt(x); svg.append(t); });
+  const dec10 = []; for (let e = Math.ceil(Math.log10(xs[0]) - 1e-9); 10 ** e <= xs[xs.length - 1] * (1 + 1e-9); e++) dec10.push(10 ** e);
+  if (decades && dec10.length >= 2) dec10.forEach(x => {
+    svg.append(svgEl("line", {x1: X(x), x2: X(x), y1: T, y2: H - B, stroke: "var(--grid)", "stroke-width": 1}));
+    const t = svgEl("text", {x: X(x), y: H - B + 16, "text-anchor": "middle"}); t.textContent = xFmt(x); svg.append(t); });
+  else xs.forEach(x => { const t = svgEl("text", {x: X(x), y: H - B + 16, "text-anchor": "middle"}); t.textContent = xFmt(x); svg.append(t); });
+  curves.forEach(c => { const p = c.points.filter(q => q.x >= xs[0] && q.x <= xs[xs.length - 1]);
+    if (p.length > 1) svg.append(svgEl("path", {d: p.map((q, i) => (i ? "L" : "M") + X(q.x) + " " + Y(q.y)).join(" "), fill: "none",
+      stroke: c.color, "stroke-width": 1.5, "stroke-dasharray": "5 4", opacity: .85})); });
   const xl = svgEl("text", {x: (L + W - R) / 2, y: H - 6, "text-anchor": "middle"}); xl.textContent = xLabel; svg.append(xl);
   const yl = svgEl("text", {x: 12, y: (T + H - B) / 2, transform: `rotate(-90 12 ${(T + H - B) / 2})`, "text-anchor": "middle"}); yl.textContent = yLabel; svg.append(yl);
   series.forEach((s, k) => {
@@ -323,7 +333,7 @@ function lineChart(series, {xLog = 10, xFmt = String, yLabel = "", xLabel = "", 
     const b = svg.getBoundingClientRect(), px = (e.clientX - b.left) / b.width * W;
     const x = xs.reduce((a, c) => Math.abs(X(c) - px) < Math.abs(X(a) - px) ? c : a, xs[0]);
     hair.setAttribute("x1", X(x)); hair.setAttribute("x2", X(x)); hair.setAttribute("visibility", "visible");
-    tip(e, [el("div", {style: "color:var(--ink-2)"}, `${xLabel} ${xFmt(x)}`), ...series.map(s => { const q = s.points.find(p => p.x === x);
+    tip(e, [el("div", {style: "color:var(--ink-2)"}, xTip ? xTip(x) : `${xLabel} ${xFmt(x)}`), ...series.map(s => { const q = s.points.find(p => p.x === x);
       return el("div", {}, swatch(s, 14), el("b", {}, q ? f3(q.y) : "–"), " ", s.name, q && q.lo != null ? ` (${f3(q.lo)}–${f3(q.hi)})` : ""); })]);
   });
   hit.addEventListener("pointerleave", () => { hair.setAttribute("visibility", "hidden"); untip(); });
@@ -597,27 +607,70 @@ function pageStage2() {
   return out;
 }
 
+const cellsFmt = v => { if (v == null) return "–"; const [d, u] = v >= 1e6 ? [1e6, "M"] : v >= 1e3 ? [1e3, "k"] : [1, ""];
+  const q = v / d; return (q >= 100 ? Math.round(q) : +q.toPrecision(2)) + u; };
+const fracFmt = f => f == null ? "–" : +(f * 100).toPrecision(2) + "%";
+function fitCurve(ft, x0, x1) {
+  if (!ft) return [];
+  return Array.from({length: 60}, (_, i) => { const x = x0 * (x1 / x0) ** (i / 59); return {x, y: ft.a - ft.b * (x / ft.x0) ** -ft.alpha}; });
+}
 function pageStage3() {
+  const S3 = (D.scaling || {}).rows || [], FITS = (D.scaling || {}).fits || [], st = M.stage3 || {}, m = state.metric;
   const out = [el("div", {class: "banner"}, "Model and readout were selected on test scores at Gate 1."), el("div", {class: "filters"}, metricFilter(render))];
-  const rows = summ({stage: "3"});
-  const tasks = uniq(rows.map(r => r.task)).sort();
-  const cards = tasks.map(t => {
-    const rs = rows.filter(r => r.task === t);
-    const combos = uniq(rs.map(r => r.probe)).sort();
-    const series = combos.slice(0, 3).map((p, i) => { const fr = uniq(rs.filter(r => r.probe === p).map(r => r.frac)).sort((a, b) => a - b);
-      return {name: p === "mlp" ? "2-layer MLP" : "linear", color: COLORS[i], points: fr.map(f => { const v = rs.filter(r => r.probe === p && r.frac === f).map(r => value(r, state.metric));
-        const m = mean(v), s = std(v); return {x: f, y: m, lo: m - s, hi: m + s, n: v.length}; })}; });
-    return el("section", {class: "card"}, el("h2", {}, taskLabel(t) + (t.startsWith("cross") ? " (cross-cohort)" : " (within-cohort)") +
+  const PROBE = {linear: "linear", mlp: "2-layer MLP"};
+  const keyOf = r => [r.scheme, r.task, r.model, r.readout].join("|");
+  const curvesBy = uniq(S3.map(keyOf)).sort((a, b) => a.split("|")[1].localeCompare(b.split("|")[1]));
+  const fitOf = (k, p) => FITS.find(f => [f.scheme, f.task, f.model, f.readout].join("|") === k && f.probe === p && f.metric === m);
+  const reachText = f => f.n_reach == null ? `never reaches ${Math.round(100 * f.reach)}% of the full-data score` :
+    `${Math.round(100 * f.reach)}% of the full-data score (${f3(f.full)}) at ${f.n_reach_at_smallest ? "≤ " : "≈ "}${cellsFmt(f.n_reach)} cells` +
+    (f.n_full ? ` (${fracFmt(f.n_reach / f.n_full)} of the pool)` : "");
+  const cards = curvesBy.map(k => {
+    const rs = S3.filter(r => keyOf(r) === k), [scheme, task] = k.split("|");
+    const probes = uniq(rs.map(r => r.probe)).sort();
+    const series = probes.map((p, i) => ({name: PROBE[p] || p, color: COLORS[i],
+      points: rs.filter(r => r.probe === p && value(r, m) != null).map(r => { const c = ciOf(r, m);
+        return {x: r.n_train, y: value(r, m), lo: c ? c[0] : null, hi: c ? c[1] : null}; })}));
+    const xs = rs.map(r => r.n_train).filter(x => x > 0), x0 = Math.min(...xs), x1 = Math.max(...xs);
+    const fracAt = x => { const r = rs.find(q => q.n_train === x); return r ? ` · ${fracFmt(r.frac)} of the pool${r.source === "stage1" ? " (Stage-1 run)" : ""}` : ""; };
+    const notes = probes.map((p, i) => { const f = fitOf(k, p); if (!f) return null;
+      return el("div", {class: "sub"}, swatch(series[i], 16), el("b", {}, series[i].name), ": ", reachText(f),
+        f.fit ? ` · fit: plateau ${f3(f.fit.a)}, exponent ${f.fit.alpha.toFixed(2)}` : ` · fit needs ≥ 5 fractions (${f.n_points})`); });
+    return el("section", {class: "card"}, el("h2", {}, taskLabel(task) + (scheme === "within" ? " (within-cohort)" : " (cross-cohort)") +
         (series.length === 1 ? ` — ${series[0].name} probe` : "")),
-      lineChart(series, {xLog: 10, xFmt: x => +(x * 100).toPrecision(3) + "%", xLabel: "training fraction (log)", yLabel: MLABEL[state.metric], height: 240, width: 420}));
+      lineChart(series, {xFmt: cellsFmt, xLabel: "training cells per fold (log)", yLabel: MLABEL[m], height: 250, width: 440, decades: true, dodge: 3,
+        curves: probes.map((p, i) => ({color: COLORS[i], points: fitCurve((fitOf(k, p) || {}).fit, x0, x1)})),
+        xTip: x => `${cellsFmt(x)} training cells${fracAt(x)}`}),
+      notes);
   });
-  out.push(el("p", {class: "sub"}, "Class-stratified subsets of each fold's training pool (≥1 cell per class), identical across probes; validation and test sets fixed. Points: mean over seeds; bars: ± 1 s.d. over seeds."));
+  const vrule = st.subsample_val ? `the same fraction of the validation pool (≥ 1 cell per slide × class, at least ${(st.val_min_cells || 0).toLocaleString()} cells)` : "the whole validation set";
+  out.push(el("p", {class: "sub"}, `x: training cells per fold (median over folds), a class-stratified subset of the fold's training pool (≥ ${st.min_per_class ?? 1} per class). ` +
+    `Epochs have at least ${(st.min_rows_per_epoch || 0).toLocaleString()} rows (a smaller subset is repeated), so every size gets a similar number of updates. ` +
+    `Validation: ${vrule}; test sets fixed. The linear probe's 100% point is the Stage-1 run. Points: mean over seeds; bars: 95% CI over test donors (each averaged over seeds); ` +
+    `dashed: fitted a − b·N^−α (≥ 5 fractions).`));
   out.push(el("div", {class: "grid2"}, cards.length ? cards : el("div", {class: "empty"}, "No Stage-3 results yet.")));
-  const flat = [];
-  uniq(rows.map(r => [r.task, r.probe, r.frac].join("|"))).forEach(k => { const [t, p, f] = k.split("|"); const v = rows.filter(r => r.task === t && r.probe === p && String(r.frac) === f).map(r => value(r, state.metric));
-    flat.push({task: t, probe: p, frac: Number(f), mean: mean(v), sd: std(v), seeds: v.length}); });
-  out.push(el("section", {class: "card"}, el("h2", {}, "All scaling results"), table([{key: "task", fmt: taskLabel, cls: "l"}, {key: "probe", cls: "l"}, {key: "frac", label: "fraction"},
-    {key: "mean", fmt: f3}, {key: "sd", label: "s.d.", fmt: f3}, {key: "seeds"}], flat.sort((a, b) => (a.task + a.probe).localeCompare(b.task + b.probe) || a.frac - b.frac), {name: "stage3"})));
+  const ciCell = (v, r) => { const c = ciOf(r, m); return c ? `${f3(c[0])}–${f3(c[1])}` : "–"; };
+  out.push(el("section", {class: "card"}, el("h2", {}, "All scaling results"), table([
+    {key: "task", fmt: taskLabel, cls: "l"}, {key: "probe", cls: "l", fmt: p => PROBE[p] || p}, {key: "frac", label: "fraction", fmt: fracFmt},
+    {key: "n_train", label: "training cells", fmt: v => Math.round(v).toLocaleString()},
+    {key: "cells_per_class", label: "cells per class (median)", fmt: v => v == null ? "–" : Math.round(v).toLocaleString()},
+    {key: "n_val", label: "validation cells", fmt: v => Math.round(v).toLocaleString()},
+    {key: "score", label: MLABEL[m], fmt: f3}, {key: "ci", label: "95% CI (donors)", fmt: ciCell},
+    {key: "sd", label: "s.d. over seeds", fmt: f3}, {key: "n_seeds", label: "seeds"}, {key: "n_donors", label: "donors"},
+    {key: "at_last_epoch", label: "best epoch = last", fmt: v => v == null ? "–" : pct(v) + "%"},
+    {key: "source", label: "run", cls: "l", fmt: v => v === "stage1" ? "Stage 1" : "Stage 3"}],
+    S3.map(r => ({...r, score: value(r, m), sd: r["sd_seed_" + m]})), {name: "stage3", caption: "best epoch = last: share of folds whose " +
+      "selected epoch is the final one (still improving when training stopped)"})));
+  out.push(el("section", {class: "card"}, el("h2", {}, "Fitted curves"), table([
+    {key: "task", fmt: taskLabel, cls: "l"}, {key: "probe", cls: "l", fmt: p => PROBE[p] || p}, {key: "n_points", label: "fractions"},
+    {key: "a", label: "plateau a", fmt: f3}, {key: "alpha", label: "exponent α", fmt: v => v == null ? "–" : v.toFixed(2)},
+    {key: "rmse", label: "RMSE", fmt: v => v == null ? "–" : v.toFixed(4)},
+    {key: "full", label: "full-data score", fmt: f3},
+    {key: "n_reach", label: "cells for 95% of it (observed)", fmt: (v, r) => v == null ? "not reached" : (r.n_reach_at_smallest ? "≤ " : "") + Math.round(v).toLocaleString()},
+    {key: "share", label: "share of the pool", fmt: fracFmt},
+    {key: "n_reach_fit", label: "cells for 95% (fit)", fmt: v => v == null ? "–" : Math.round(v).toLocaleString()}],
+    FITS.filter(f => f.metric === m).map(f => ({...f, a: f.fit && f.fit.a, alpha: f.fit && f.fit.alpha, rmse: f.fit && f.fit.rmse,
+      share: f.n_reach != null && f.n_full ? f.n_reach / f.n_full : null})),
+    {name: "stage3_fits", caption: "observed: first crossing of 95% of the full-data score, interpolated in log cells; fit: where a − b·N^−α reaches it"})));
   return out;
 }
 

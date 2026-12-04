@@ -482,13 +482,14 @@ def make_synthetic(work: Path, seed: int = 0) -> Path:
         "extract": {"region_px": 512, "num_workers": 0, "slide_overhead_s": 1, "bin_overhead_s": 1},
         "slurm": {"partition": None, "max_hours": 1, "cpus": 2},
         "classify": {"within_cohorts": ["A", "B"], "epochs": 6, "patience": 3, "batch_size": 64,
+                     "save_predictions": ["1", "2a"],
                      "grid": {"lr": [1e-2, 1e-3], "weight_decay": [1e-4], "loss_weights": ["none", "by_cell_type"]}},
         "genexp": {"sets": {"GX": {"cohort": "A"}}, "num_genes": 20, "top": [5, 10, 20], "hvg_max_genes": 30,
                    "readout": "auto"},
         # nucleus at 32 (= the model input: an own 2a file, not the stage-1 one) and 64 (as is + resized)
         "stage2": {"cohorts": ["A", "B"], "fov_px": [16, 32, 64], "inputs": ["as_is", "resized"],
                    "readouts": ["cls", "central", "nucleus"], "nucleus_fov_px": [32, 64]},
-        "stage3": {"fractions": [0.1, 1.0], "seeds": [0, 1], "mlp": {"hidden": 16, "grid": {
+        "stage3": {"fractions": [0.1, 1.0], "seeds": [0, 1], "min_rows_per_epoch": 400, "val_min_cells": 20, "mlp": {"hidden": 16, "grid": {
             "lr": [1e-2], "weight_decay": [1e-4], "loss_weights": ["none"]}}},
     }
     p = work / "bench_synthetic.yaml"
@@ -529,6 +530,24 @@ def run_synthetic(out: Optional[str] = None, keep: bool = False) -> int:
             return 0 if stages == want and "classify_summary" in html else 1
         _step(results, "site holds stage 1, 2a, 2b, 3 results", check_site)
 
+        def check_scaling():
+            from bench.report.collect import collect
+            d = collect(g)
+            st = g.stage3
+            recs = [read_json(p) for p in (g.root / "results" / "3").glob("classify/**/fold_*.json")]
+            sub = [r for r in recs if r["frac"] < 1.0]
+            filled = all(r["n"]["train_rows_per_epoch"] >= min(st.min_rows_per_epoch, r["n"]["train_pool"])
+                         and r["n"]["train_rows_per_epoch"] % r["n"]["train"] == 0 for r in sub)
+            val_ok = all(r["n"]["val"] <= r["n"]["val_pool"] and (r["n"]["val"] < r["n"]["val_pool"] or r["n"]["val_pool"] <= st.val_min_cells)
+                         for r in sub) and all(r["n"]["val"] == r["n"]["val_pool"] for r in recs if r["frac"] >= 1.0)
+            once = not any(r["frac"] >= 1.0 and (r["probe"] == "linear" or r["seed"] != st.seeds[0]) for r in recs)
+            full = [r for r in d["scaling"]["rows"] if r["probe"] == "linear" and r["frac"] >= 1.0]
+            from_s1 = bool(full) and all(r["source"] == "stage1" for r in full)
+            print(f"  {len(sub)} subset folds: epochs filled {filled}, validation subsampled {val_ok}; 1.0 once {once}; "
+                  f"linear 1.0 from Stage 1: {from_s1} ({len(full)} curves)")
+            return 0 if sub and filled and val_ok and once and from_s1 else 1
+        _step(results, "stage 3: epochs filled, validation subsampled, 1.0 once, linear 1.0 = Stage 1", check_scaling)
+
         def check_resized():
             import h5py
             from bench.extract.store import embeddings_path
@@ -566,6 +585,52 @@ def run_synthetic(out: Optional[str] = None, keep: bool = False) -> int:
                 print(f"  {'missing' if x in want else 'unexpected'}: {x}")
             return 0 if got == want else 1
         _step(results, "stage-2a classified for cls, central (+ nucleus where stored), 2b central only", check_stage2_readouts)
+
+        def check_predictions():
+            from bench.probe.run import plan_jobs, predictions_path
+            from bench.registry import load_slides
+            bad, n = [], 0
+            for st in g.classify.save_predictions:
+                for j in plan_jobs(g, st, g.enabled_models(), load_slides(g)):
+                    d = Path(j["out"])
+                    for fj in sorted(d.glob("fold_*.json")):
+                        rec, p = read_json(fj), predictions_path(d, int(fj.stem.split("_")[1]))
+                        if not p.exists():
+                            bad.append(f"missing {p}")
+                            continue
+                        with np.load(p) as z:
+                            k = len(z["classes"])
+                            cm = np.bincount(z["label"].astype(np.int64) * k + z["pred"], minlength=k * k).reshape(k, k)
+                            ok = (cm.tolist() == rec["test"]["confusion_matrix"] and list(z["classes"]) == rec["classes"]
+                                  and "prob" in z.files and np.allclose(z["prob"].astype(np.float32).sum(1), 1, atol=1e-2))
+                        n += 1
+                        if not ok:
+                            bad.append(f"{p}: confusion / classes / probabilities differ from {fj.name}")
+            print(f"  {n} prediction files")
+            for b in bad[:10]:
+                print("  " + b)
+            return 0 if n and not bad else 1
+        _step(results, "per-cell predictions saved, each matching its fold's confusion matrix", check_predictions)
+
+        def check_neighbourhood():
+            import pandas as pd
+            from bench import cli
+            from bench.report.neighbourhood import out_dir
+            rc = cli.cmd_neighbourhood(g, _ns(stage=list(g.classify.save_predictions), workers=2))
+            df = pd.read_parquet(out_dir(g) / "summary.parquet")
+            want = {}
+            for p in (g.root / "results").glob("*/classify/**/_DONE.json"):
+                for fj in p.parent.glob("fold_*.json"):
+                    r = read_json(fj)
+                    if r["stage"] in g.classify.save_predictions:
+                        k = (r["stage"], r["scheme"], r["model"], r["readout"], r["variant"])
+                        want[k] = want.get(k, 0) + r["n"]["test"]
+            got = df.groupby(["stage", "scheme", "model", "readout", "variant"])["n"].sum().to_dict()
+            got = {k: int(v) for k, v in got.items()}
+            print(f"  {len(got)} (stage, scheme, model, readout, variant) groups, {sum(got.values())} test cells; "
+                  f"crop half-widths {sorted(df['half'].unique().tolist())}")
+            return 0 if rc == 0 and got == want and (df["elig"] <= df["n"]).all() else 1
+        _step(results, "neighbourhood: every test cell counted once, per job", check_neighbourhood)
 
         def check_nuclei():
             import h5py

@@ -6,7 +6,9 @@ shared float16 embedding tensor), MLP probes with bench/probe/mlp.py.
 
 Results: {bench_root}/results/{stage}/classify/{scheme}/{model}/{readout}/{variant}/
             [frac_{f}/seed_{s}/{probe}/]fold_{k}.json  + _DONE.json (inputs hash, provenance)
-A job is done when every _DONE.json exists with the current inputs hash (config, folds, manifest).
+            [...]/predictions/fold_{k}.npz   per-cell test predictions, for stages in classify.save_predictions
+A job is done when every _DONE.json exists with the current inputs hash (config, folds, manifest) and,
+for a stage in classify.save_predictions, records its prediction files.
 """
 from __future__ import annotations
 
@@ -21,7 +23,7 @@ import numpy as np
 from bench.config import BenchConfig, stable_hash, without_planning
 from bench.extract import planner
 from bench.registry import Fold, Slide, class_names, classification_folds, load_slides, stage2_slides
-from bench.utils import LOG, fmt_hours, read_json, write_json
+from bench.utils import LOG, atomic_path, fmt_hours, read_json, write_json
 
 STAGES = ("1", "2a", "2b", "3")
 
@@ -82,23 +84,34 @@ def streamed_gb(cfg: BenchConfig, stage: str, probe: Optional[str], sizes: List[
     """GB of float16 embedding rows the trainer gathers in host RAM and copies to the GPU when every trial
     runs `epochs` epochs -- what a classification job's time is proportional to.
 
-    Linear probes (trainer.train_linear_jointly): every epoch, each stream (fold x Stage-3 fraction) is
-    padded to the largest stream's batches, and each fold has a val pass; at the end two val passes and
-    one test pass. MLP probes (Stage 3): every trial of every fold x fraction on its own."""
+    Linear probes (trainer.train_linear_jointly): every epoch, each stream (a fold; in Stage 3 a fold x seed of
+    one fraction, with the epoch filled to stage3.min_rows_per_epoch) is padded to the largest stream's batches,
+    and each stream has a val pass; at the end two val passes and one test pass. MLP probes (Stage 3): every trial
+    of every fold x fraction x seed on its own."""
     if not sizes:
         return 0.0
-    fracs = [min(1.0, f) for f in cfg.stage3.fractions] if stage == "3" else [1.0]
-    if n_seeds is None:
-        n_seeds = len(cfg.stage3.seeds) if stage == "3" else 1
-    val, test = sum(s[1] for s in sizes), sum(s[2] for s in sizes)
-    if probe == "mlp":
-        g = cfg.stage3.mlp.grid
-        trials = len(g.lr) * len(g.weight_decay) * len(g.loss_weights)
-        rows = trials * sum(epochs * (f * tr + va) + 2 * va + te for tr, va, te in sizes for f in fracs)
-    else:
-        widest = max(fracs) * max(s[0] for s in sizes)
-        rows = epochs * (len(fracs) * len(sizes) * widest + len(fracs) * val) + len(fracs) * (2 * val + test)
-    return n_seeds * rows * dim * 2 / 1e9
+    if stage != "3":
+        val, test = sum(s[1] for s in sizes), sum(s[2] for s in sizes)
+        widest = max(s[0] for s in sizes)
+        return (epochs * (len(sizes) * widest + val) + 2 * val + test) * dim * 2 / 1e9
+    st = cfg.stage3
+    seeds = st.seeds[:n_seeds] if n_seeds is not None else st.seeds
+    test = sum(s[2] for s in sizes)
+    rows = 0.0
+    for f in st.fractions:    # one trainer run per fraction (run_probe_job)
+        k = sum(1 for s in seeds if f < 1.0 or (probe != "linear" and s == st.seeds[0]))
+        if not k:
+            continue
+        tr = [t if f >= 1.0 else max(f * t, min(st.min_rows_per_epoch, t)) for t, _, _ in sizes]
+        va = [v if f >= 1.0 or not st.subsample_val else min(v, max(f * v, st.val_min_cells)) for _, v, _ in sizes]
+        if probe == "mlp":
+            g = st.mlp.grid
+            trials = len(g.lr) * len(g.weight_decay) * len(g.loss_weights)
+            rows += k * trials * sum(epochs * (t + v) + 2 * v + s[2] for t, v, s in zip(tr, va, sizes))
+        else:
+            # every (fold, seed) stream of the run is padded to the largest one's batches each epoch
+            rows += k * (epochs * (len(sizes) * max(tr) + sum(va)) + 2 * sum(va) + test)
+    return rows * dim * 2 / 1e9
 
 
 def _rates(cfg: BenchConfig) -> tuple:
@@ -177,19 +190,37 @@ def inputs_hash(cfg: BenchConfig, job: dict) -> str:
              "classify": without_planning(cfg.dump()["classify"]), "mapping": cfg.mapping,
              "manifest": {s[0]: str(sm.loc[s[0], "hash_classify"]) for s in job["slides"] if s[0] in sm.index}}
     if job["stage"] == "3":
-        parts["stage3"] = without_planning(cfg.dump()["stage3"])
+        # not the lists of fractions, seeds and probes: each result directory is one (fraction, seed, probe), so
+        # adding a fraction later runs only that one
+        parts["stage3"] = {k: v for k, v in without_planning(cfg.dump()["stage3"]).items()
+                           if k not in ("fractions", "seeds", "probes")}
     return stable_hash(parts)
 
 
 def _units(cfg: BenchConfig, job: dict) -> List[tuple]:
+    """Stage 3: (fraction, seed, probe) per fraction and seed. At 1.0 the seed changes no data, so it runs once
+    (first seed), and not at all for the linear probe: its 1.0 point is the Stage-1 run (same folds, grid and
+    training; the report takes it from there)."""
     if job["stage"] != "3":
         return [(None, None, None)]
-    return [(f, s, job["probe"]) for s in cfg.stage3.seeds for f in cfg.stage3.fractions]
+    return [(f, s, job["probe"]) for s in cfg.stage3.seeds for f in cfg.stage3.fractions
+            if f < 1.0 or (job["probe"] != "linear" and s == cfg.stage3.seeds[0])]
+
+
+def predictions_path(unit_dir: Path, k: int) -> Path:
+    return unit_dir / "predictions" / f"fold_{k}.npz"
+
+
+def wants_predictions(cfg: BenchConfig, job: dict) -> bool:
+    return job["stage"] in cfg.classify.save_predictions
 
 
 def _unit_done(cfg: BenchConfig, job: dict, unit: tuple, h: str) -> bool:
     m = read_json(sub_dir(Path(job["out"]), *unit) / "_DONE.json")
-    return bool(m) and m.get("inputs_hash") == h
+    if not m or m.get("inputs_hash") != h:
+        return False
+    # results from before classify.save_predictions listed this stage have no prediction files: run again once
+    return not wants_predictions(cfg, job) or m.get("predictions") == m.get("n_folds")
 
 
 def job_done(cfg: BenchConfig, job: dict) -> bool:
@@ -202,19 +233,22 @@ def job_done(cfg: BenchConfig, job: dict) -> bool:
 
 # ── running ──
 
-def _fold_record(cfg, job, prep, data, best: dict, trials: List[dict], unit: tuple, n_train: int) -> dict:
+def _fold_record(cfg, job, prep, data, best: dict, trials: List[dict], unit: tuple, n_train: int,
+                 val_rows: Optional[np.ndarray] = None, rows_per_epoch: Optional[int] = None) -> dict:
     from bench.probe.metrics import group_mean, per_slide, summarize
     names, cohorts, donors = data.slide_names, [s.cohort for s in data.slides], [s.donor for s in data.slides]
     te = prep.test
     y = prep.local[te]
     pred = np.asarray(best["test_predictions"])
     rows = per_slide(y, pred, data.slide_idx[te], names, cohorts, donors, prep.classes, prep.dropped_test)
-    vy = prep.local[prep.val]
+    va = prep.val if val_rows is None else val_rows
+    vy = prep.local[va]
     return {
         "stage": job["stage"], "scheme": job["scheme"], "model": job["model"], "readout": job["readout"],
         "variant": job["variant"], "probe": unit[2] or "linear", "frac": unit[0], "seed": unit[1],
         "task": prep.fold.task, "fold": prep.fold.to_dict(), "classes": prep.classes,
-        "n": {"train": int(n_train), "train_pool": int(len(prep.train)), "val": int(len(prep.val)), "test": int(len(te))},
+        "n": {"train": int(n_train), "train_pool": int(len(prep.train)), "val": int(len(va)), "val_pool": int(len(prep.val)),
+              "train_rows_per_epoch": int(rows_per_epoch or n_train), "test": int(len(te))},
         "dropped": {"val": prep.dropped_val, "test": {names[k]: v for k, v in prep.dropped_test.items()}},
         "best_trial": best["trial"], "selected_epoch": best.get("selected_epoch"), "epochs_trained": best.get("epochs_trained"),
         "val": summarize(vy, np.asarray(best["val_predictions"]), prep.classes) if best.get("val_predictions") is not None else None,
@@ -224,6 +258,25 @@ def _fold_record(cfg, job, prep, data, best: dict, trials: List[dict], unit: tup
         "trials": trials,
         "curves": {k: best.get(k) for k in ("train_loss_curve", "val_loss_curve", "val_score_curve")},
     }
+
+
+def _fold_predictions(prep, data, best: dict) -> Dict[str, np.ndarray]:
+    """Per test cell of the fold, in prep.test order: (slide, manifest row) identify the cell -- the keys
+    folds and the manifest share -- with its label and prediction as indices into `classes`, and the softmax
+    probabilities of the selected trial (linear probes; MLP results carry none)."""
+    te = prep.test
+    sl = data.slide_idx[te]
+    used = np.unique(sl)
+    out = {
+        "classes": np.asarray(prep.classes), "slides": np.asarray([data.slide_names[i] for i in used]),
+        "slide": np.searchsorted(used, sl).astype(np.int32), "mrow": data.mrow[te].astype(np.int64),
+        "label": prep.local[te].astype(np.int8), "pred": np.asarray(best["test_predictions"]).astype(np.int8),
+        "task": np.asarray(prep.fold.task), "fold_key": np.asarray(prep.fold.key),
+    }
+    probs = best.get("test_probabilities")
+    if probs is not None:
+        out["prob"] = np.asarray(probs, dtype=np.float16)
+    return out
 
 
 def _trial_info(c) -> dict:
@@ -242,12 +295,18 @@ def _pick(fold_results: List[dict], configs) -> tuple:
     return best, trials
 
 
-def _write_unit(cfg, job, unit, records: List[dict], h: str, seconds: float, timing: Optional[dict] = None) -> None:
+def _write_unit(cfg, job, unit, records: List[dict], h: str, seconds: float, timing: Optional[dict] = None,
+                predictions: Optional[List[Dict[str, np.ndarray]]] = None) -> None:
     from bench.provenance import collect
     d = sub_dir(Path(job["out"]), *unit)
     for k, rec in enumerate(records):
         write_json(d / f"fold_{k}.json", rec)
+    for k, p in enumerate(predictions or []):     # before _DONE.json: a done flag implies the files exist
+        with atomic_path(predictions_path(d, k)) as tmp:
+            with open(tmp, "wb") as fh:
+                np.savez_compressed(fh, **p)
     write_json(d / "_DONE.json", {"inputs_hash": h, "n_folds": len(records), "seconds": round(seconds, 1),
+                                  **({"predictions": len(predictions)} if predictions else {}),
                                   **({"timing": timing} if timing else {}), "provenance": collect(cfg)})
 
 
@@ -260,7 +319,7 @@ def _progress(key: str, t0: float):
 
 def run_probe_job(cfg: BenchConfig, job: dict, device: str) -> None:
     from bench.probe.data import load, z_stats
-    from bench.probe.folds import fold_data, prepare, stage3_train_rows, trial_configs
+    from bench.probe.folds import fill_epoch, fold_data, prepare, stage3_train_rows, stage3_val_rows, trial_configs
     from src.python.classifier_training.trainer import train_linear_jointly
 
     t0 = time.time()
@@ -293,35 +352,39 @@ def run_probe_job(cfg: BenchConfig, job: dict, device: str) -> None:
             zs[key] = z_stats(data.emb, rows)
         return zs[key]
 
-    by_seed: Dict[Optional[int], List[tuple]] = {}
+    # one trainer run per Stage-3 fraction (all seeds): the trainer pads every stream to the largest one's batches
+    # each epoch, and a run lasts until its slowest trial stops, so mixing sizes would stream mostly padding
+    groups: Dict[Optional[float], List[tuple]] = {}
     for u in todo:
-        by_seed.setdefault(u[1], []).append(u)
-    for seed, units in by_seed.items():
+        groups.setdefault(u[0], []).append(u)
+    for units in groups.values():
         t1 = time.time()
-        entries = []   # (unit, prep index, train rows, configs)
+        entries = []   # (unit, prep index, train rows (unique), configs, val rows, train rows per epoch)
         for u in units:
             for i, p in enumerate(preps):
                 rows = p.train if u[0] is None else stage3_train_rows(cfg, p, data, u[0], u[1])
-                s = cfg.classify.seed if seed is None else seed
+                vrows = p.val if u[0] is None else stage3_val_rows(cfg, p, data, u[0], u[1])
+                fit = rows if u[0] is None else fill_epoch(rows, cfg.stage3.min_rows_per_epoch)
+                s = cfg.classify.seed if u[1] is None else u[1]
                 if u[2] == "mlp":
                     configs = trial_configs(cfg, dim, p.classes, cfg.stage3.mlp.grid, s, cfg.stage3.mlp.hidden,
                                             cfg.stage3.mlp.dropout)
                 else:
                     configs = trial_configs(cfg, dim, p.classes, cfg.classify.grid, s)
-                entries.append((u, i, rows, configs))
+                entries.append((u, i, rows, configs, vrows, fit))
         results: Dict[tuple, tuple] = {}
         timing = None
         lin = [e for e in entries if e[0][2] != "mlp"]
         if lin:
-            fds = [fold_data(cfg, preps[i], data, cf, metric, rows, z_of(i, rows)) for (_, i, rows, cf) in lin]
+            fds = [fold_data(cfg, preps[i], data, cf, metric, fit, z_of(i, rows), vrows) for (_, i, rows, cf, vrows, fit) in lin]
             t_train = time.time()
             out, _ = train_linear_jointly(data.emb, fds, device, progress=_progress(job["key"], t_train))
             train_s = time.time() - t_train
             for e, fr in zip(lin, out):
-                results[(e[0], e[1])] = (*_pick(fr, e[3]), len(e[2]))
+                results[(e[0], e[1])] = (*_pick(fr, e[3]), len(e[2]), e[4], len(e[5]))
             # measured throughput, for `bench calibrate --from-status` (each entry is one trainer stream)
             epochs_run = max(r["epochs_trained"] for fr in out for r in fr)
-            sizes = [(len(rows), len(preps[i].val), len(preps[i].test)) for (_, i, rows, _) in lin]
+            sizes = [(len(fit), len(vrows), len(preps[i].test)) for (_, i, rows, _, vrows, fit) in lin]
             timing = {"dim": dim, "load_s": round(load_s, 1), "load_gb": round(data.emb.numel() * 2 / 1e9, 2),
                       "train_s": round(train_s, 1), "epochs_run": epochs_run,
                       "streamed_gb": round(streamed_gb(cfg, "1", None, sizes, dim, epochs_run, n_seeds=1), 1)}
@@ -329,16 +392,18 @@ def run_probe_job(cfg: BenchConfig, job: dict, device: str) -> None:
                      job["key"], fmt_hours(train_s / 3600), epochs_run, timing["streamed_gb"],
                      timing["streamed_gb"] / max(train_s, 1e-6), fmt_hours(load_s / 3600),
                      timing["load_gb"] / max(load_s, 1e-6))
-        for (u, i, rows, cf) in [e for e in entries if e[0][2] == "mlp"]:
+        for (u, i, rows, cf, vrows, fit) in [e for e in entries if e[0][2] == "mlp"]:
             from bench.probe.mlp import train_mlp
             z = z_of(i, rows)
-            fd = fold_data(cfg, preps[i], data, cf, metric, rows, z)
+            fd = fold_data(cfg, preps[i], data, cf, metric, fit, z, vrows)
             fr = [train_mlp(data.emb, fd, c, device, z) for c in cf]
-            results[(u, i)] = (*_pick(fr, cf), len(rows))
+            results[(u, i)] = (*_pick(fr, cf), len(rows), vrows, len(fit))
         for u in units:
-            recs = [_fold_record(cfg, job, preps[i], data, *results[(u, i)][:2], u, results[(u, i)][2])
+            recs = [_fold_record(cfg, job, preps[i], data, *results[(u, i)][:2], u, *results[(u, i)][2:])
                     for i in range(len(preps))]
-            _write_unit(cfg, job, u, recs, h, time.time() - t1, timing)
+            preds = ([_fold_predictions(preps[i], data, results[(u, i)][0]) for i in range(len(preps))]
+                     if wants_predictions(cfg, job) else None)
+            _write_unit(cfg, job, u, recs, h, time.time() - t1, timing, preds)
     LOG.info("%s done in %s", job["key"], fmt_hours((time.time() - t0) / 3600))
 
 

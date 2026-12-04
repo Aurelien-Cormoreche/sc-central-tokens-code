@@ -254,6 +254,140 @@ def compact_fold(f: dict, train_n: Optional[Dict[str, int]] = None) -> dict:
     }
 
 
+# ── Stage 3: scaling ──
+
+SCALING_METRICS = (*SCALARS, "slide_mean_macro_f1_present")
+FIT_MIN_POINTS = 5
+REACH = 0.95
+
+
+def _score(f: dict, m: str) -> Optional[float]:
+    if m == "slide_mean_macro_f1_present":
+        return (f.get("test_slide_mean") or {}).get("macro_f1_present")
+    return f["test"].get(m)
+
+
+def _donor_scores(fs: List[dict], m: str) -> Dict[str, float]:
+    """Per test donor: within -> its fold's score (one donor per fold); otherwise the mean of the donor's per-slide
+    values (the slide-mean metric uses macro F1)."""
+    if fs and fs[0]["scheme"] == "within":
+        return {f["fold"]["key"]: v for f in fs if (v := _score(f, m)) is not None}
+    base = "macro_f1_present" if m == "slide_mean_macro_f1_present" else m
+    by: Dict[str, List[float]] = defaultdict(list)
+    for f in fs:
+        for sl in f.get("test_slides", []):
+            if sl.get(base) is not None:
+                by[f"{sl['cohort']}/{sl['donor']}"].append(sl[base])
+    return {d: float(np.mean(v)) for d, v in by.items()}
+
+
+def saturating_fit(x, y) -> Optional[dict]:
+    """Least squares y = a - b * (x / x0)^-alpha with b >= 0 (x0 = smallest x): alpha on a log grid, (a, b) linear
+    given alpha."""
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    if len(x) < 3 or np.ptp(x) == 0:
+        return None
+    x0 = float(x.min())
+    best = None
+    for al in np.geomspace(0.01, 3.0, 600):
+        z = (x / x0) ** -al
+        A = np.stack([np.ones_like(z), -z], 1)
+        (a, b), *_ = np.linalg.lstsq(A, y, rcond=None)
+        if b < 0:
+            continue
+        sse = float(((A @ np.array([a, b]) - y) ** 2).sum())
+        if best is None or sse < best[0]:
+            best = (sse, float(a), float(b), float(al))
+    if best is None:
+        return None
+    sse, a, b, al = best
+    return {"a": a, "b": b, "alpha": al, "x0": x0, "rmse": float(np.sqrt(sse / len(x)))}
+
+
+def cells_to_reach(x, y, target: float) -> tuple:
+    """First crossing of `target` on the observed curve, interpolated linearly in log x: (cells, reached at the
+    smallest x already); (None, False) if never reached."""
+    for i, (xi, yi) in enumerate(zip(x, y)):
+        if yi >= target:
+            if i == 0:
+                return float(xi), True
+            xa, ya = x[i - 1], y[i - 1]
+            t = (target - ya) / (yi - ya)
+            return float(np.exp(np.log(xa) + t * (np.log(xi) - np.log(xa)))), False
+    return None, False
+
+
+def scaling(folds: List[dict], epochs: int, per_slide: Optional[Dict[str, Dict[str, int]]] = None,
+            min_per_class: int = 1) -> dict:
+    """Stage-3 curves: per (scheme, task, model, readout, probe, fraction), seeds pooled. x = training cells per fold
+    (median over folds); score = mean over seeds of the task score (mean over folds); CI = bootstrap over test donors,
+    each donor averaged over seeds. The linear probe's 1.0 point is the Stage-1 run of the same model and readout.
+    Fits a - b N^-alpha per curve with >= FIT_MIN_POINTS fractions, and the cells needed for REACH x the full-data score."""
+    s3 = [f for f in folds if f["stage"] == "3"]
+    s3_keys = {(f["scheme"], f["task"], f["model"], f["readout"]) for f in s3 if f.get("probe", "linear") == "linear"}
+    have_full = {(f["scheme"], f["task"], f["model"], f["readout"]) for f in s3
+                 if f.get("probe", "linear") == "linear" and (f.get("frac") or 0) >= 1.0}
+    s1 = [{**f, "frac": 1.0, "_source": "stage1"} for f in folds
+          if f["stage"] == "1" and f.get("variant") == "native" and f.get("frac") is None
+          and (k := (f["scheme"], f["task"], f["model"], f["readout"])) in s3_keys and k not in have_full]
+    groups: Dict[tuple, List[dict]] = defaultdict(list)
+    for f in s3 + s1:
+        groups[(f["scheme"], f["task"], f["model"], f["readout"], f.get("probe") or "linear", float(f["frac"]))].append(f)
+    rows = []
+    for (scheme, task, model, readout, probe, frac), fs in groups.items():
+        by_seed: Dict[object, List[dict]] = defaultdict(list)
+        for f in fs:
+            by_seed[f.get("seed")].append(f)
+        sel = [f["selected_epoch"] for f in fs if f.get("selected_epoch") is not None]
+        per_class = [float(np.median(list(c.values()))) for f in fs
+                     if (c := train_counts(f, per_slide or {}, min_per_class)) and sum(c.values())]
+        row = {"scheme": scheme, "task": task, "model": model, "readout": readout, "probe": probe, "frac": frac,
+               "source": fs[0].get("_source", "stage3"), "n_seeds": len(by_seed),
+               "n_folds": max(len(v) for v in by_seed.values()),
+               "n_train": float(np.median([f["n"]["train"] for f in fs])),
+               "n_train_pool": float(np.median([f["n"].get("train_pool", f["n"]["train"]) for f in fs])),
+               "n_val": float(np.median([f["n"]["val"] for f in fs])),
+               "cells_per_class": float(np.median(per_class)) if per_class else None,
+               "at_last_epoch": float(np.mean([e >= epochs for e in sel])) if sel else None}
+        for m in SCALING_METRICS:
+            seed_scores = [float(np.mean(v)) for sf in by_seed.values() if (v := [x for f in sf if (x := _score(f, m)) is not None])]
+            row[m] = float(np.mean(seed_scores)) if seed_scores else None
+            row[f"sd_seed_{m}"] = float(np.std(seed_scores, ddof=1)) if len(seed_scores) > 1 else None
+            donors: Dict[str, List[float]] = defaultdict(list)
+            for sf in by_seed.values():
+                for d, v in _donor_scores(sf, m).items():
+                    donors[d].append(v)
+            dv = [float(np.mean(v)) for v in donors.values()]
+            row[f"ci_{m}"] = list(bootstrap_ci(dv))
+            if m == "macro_f1_present":
+                row["n_donors"] = len(dv)
+        rows.append(row)
+    rows.sort(key=lambda r: (r["scheme"], r["task"], r["model"], r["readout"], r["probe"], r["frac"]))
+    fits = []
+    curves: Dict[tuple, List[dict]] = defaultdict(list)
+    for r in rows:
+        curves[(r["scheme"], r["task"], r["model"], r["readout"], r["probe"])].append(r)
+    for (scheme, task, model, readout, probe), rs in curves.items():
+        rs = sorted(rs, key=lambda r: r["n_train"])
+        for m in SCALING_METRICS:
+            pts = [(r["n_train"], r[m]) for r in rs if r[m] is not None and r["n_train"] > 0]
+            if not pts:
+                continue
+            x, y = [p[0] for p in pts], [p[1] for p in pts]
+            full = [r for r in rs if r["frac"] >= 1.0 and r[m] is not None]
+            out = {"scheme": scheme, "task": task, "model": model, "readout": readout, "probe": probe, "metric": m,
+                   "n_points": len(pts), "fit": saturating_fit(x, y) if len(pts) >= FIT_MIN_POINTS else None,
+                   "full": full[0][m] if full else None, "n_full": full[0]["n_train"] if full else None,
+                   "reach": REACH, "n_reach": None, "n_reach_at_smallest": False, "n_reach_fit": None}
+            if full:
+                out["n_reach"], out["n_reach_at_smallest"] = cells_to_reach(x, y, REACH * out["full"])
+                ft = out["fit"]
+                if ft and ft["b"] > 0 and ft["a"] > REACH * out["full"]:
+                    out["n_reach_fit"] = ft["x0"] * (ft["b"] / (ft["a"] - REACH * out["full"])) ** (1 / ft["alpha"])
+            fits.append(out)
+    return {"rows": rows, "fits": fits}
+
+
 def summarize_genexp(recs: List[dict]) -> List[dict]:
     groups: Dict[tuple, List[dict]] = defaultdict(list)
     for r in recs:
@@ -287,5 +421,6 @@ def collect(cfg: BenchConfig) -> dict:
     return {"classify_summary": summarize_classify(folds),
             "classify_folds": [compact_fold(f, train_counts(f, per_slide, mpc)) for f in folds],
             "transfer": transfer(folds),
+            "scaling": scaling(folds, cfg.classify.epochs, per_slide, mpc),
             "genexp_summary": summarize_genexp(gx),
             "genexp_folds": [{k: r[k] for k in ("set", "model", "readout", "fold", "test", "n_genes")} for r in gx]}

@@ -100,6 +100,9 @@ classify:
   batch_size: 1024
   zscore: true
   grid: {lr: [1.0e-3, 1.0e-4], weight_decay: [1.0e-4, 1.0e-2], loss_weights: [none, by_cell_type]}
+  # per-cell test predictions + probabilities -> results/.../predictions/fold_{k}.npz (`bench neighbourhood`).
+  # Added 2026-12-03: finished stage-1 / 2a jobs re-run once (~15.5 + ~4 GPU-h), their fold JSONs are rewritten.
+  save_predictions: ["1", "2a"]
 
 genexp:
   sets:
@@ -146,9 +149,16 @@ nuclei:
   min_matched_frac: 0.5         # fail a slide where fewer cells have a nucleus polygon
 
 stage3:
-  fractions: [0.005, 0.01, 0.05, 1.0]
+  # class-stratified fractions of each fold's training pool, ~2-3 per decade. 1.0 runs once: MLP with the first seed;
+  # the linear probe's 1.0 point is the Stage-1 run (the report takes it from there)
+  fractions: [0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0]
   seeds: [0, 1, 2]
   min_per_class: 1
+  # smaller subsets are repeated (reshuffled) to fill epochs of >= this many rows: similar updates per epoch at every size
+  min_rows_per_epoch: 50000
+  # validation = the same fraction of the fold's validation pool (>= 1 cell per slide x class, >= val_min_cells)
+  subsample_val: true
+  val_min_cells: 500
   probes: {linear: [within, cross_loco], mlp: [cross_loco]}
   mlp: {hidden: 256, dropout: 0.2, grid: {lr: [1.0e-3, 1.0e-4], weight_decay: [1.0e-4], loss_weights: [none, by_cell_type]}}
 

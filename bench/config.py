@@ -200,6 +200,10 @@ class ClassifyCfg(_Strict):
     batch_size: int = 1024
     zscore: bool = True
     grid: Grid = Field(default_factory=Grid)
+    # Stages whose jobs also write each fold's per-cell test predictions (+ softmax probabilities for linear probes):
+    # {result dir}/predictions/fold_{k}.npz, read by `bench neighbourhood`. Not in the inputs hash: adding a stage
+    # re-runs that stage's finished jobs once (fold JSONs rewritten from the new run), nothing else is invalidated.
+    save_predictions: List[Literal["1", "2a", "2b", "3"]] = Field(default_factory=list)
     # Planning priors (time limits; `bench calibrate --from-status` measures both from finished jobs). Every
     # epoch the trainer gathers the train rows from host RAM and copies them to the GPU, so time scales with
     # bytes (rows x dim x 2), not with cells: bench/probe/run.py::streamed_gb.
@@ -318,12 +322,29 @@ class MlpCfg(_Strict):
 
 
 class Stage3(_Strict):
-    fractions: List[float] = Field(default_factory=lambda: [0.005, 0.01, 0.05, 1.0])
+    # class-stratified fractions of each fold's training pool, ~2-3 per decade. 1.0 runs once (one seed; the
+    # linear probe's 1.0 point is the Stage-1 result, the same run).
+    fractions: List[float] = Field(default_factory=lambda: [
+        0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0])
     seeds: List[int] = Field(default_factory=lambda: [0, 1, 2])
     min_per_class: int = 1
+    # a training subset smaller than this is repeated (reshuffled each pass) to fill an epoch of at least this many
+    # rows, so every fraction gets about as many updates per epoch (validation and early stopping stay per epoch)
+    min_rows_per_epoch: int = 50000
+    # validation drawn like the training subset (same fraction, stratified by slide x class, >= 1 per stratum),
+    # at least val_min_cells; false = every fraction uses the fold's whole validation set
+    subsample_val: bool = True
+    val_min_cells: int = 500
     probes: Dict[str, List[str]] = Field(default_factory=lambda: {
         "linear": ["within", "cross_loco"], "mlp": ["cross_loco"]})
     mlp: MlpCfg = Field(default_factory=MlpCfg)
+
+    @field_validator("fractions")
+    @classmethod
+    def _fracs(cls, v):
+        if not v or any(not 0 < f <= 1 for f in v):
+            raise ValueError("stage3.fractions must be in (0, 1]")
+        return sorted(set(v))
 
 
 class SmokeCfg(_Strict):
@@ -417,9 +438,9 @@ class BenchConfig(_Strict):
         return stable_hash({s: d[s] for s in sections})
 
 
-# planning priors / resources: changing them must not invalidate finished results
+# planning priors / resources / extra outputs: changing them must not invalidate finished results
 PLANNING_KEYS = {"gpu_cells_per_s", "gpu_hours_per_fold", "mem_gb", "cells_per_s", "batch_size_hint",
-                 "load_gb_per_s", "stream_gb_per_s"}
+                 "load_gb_per_s", "stream_gb_per_s", "save_predictions"}
 
 
 def without_planning(d: Any) -> Any:

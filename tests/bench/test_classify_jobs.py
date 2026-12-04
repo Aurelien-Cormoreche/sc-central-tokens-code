@@ -27,11 +27,23 @@ def test_streamed_gb_counts_padding_val_and_test_passes(cfg):
     assert streamed_gb(cfg, "1", None, sizes, dim, epochs) == pytest.approx(rows * dim * 2 / 1e9)
     # time is proportional to the embedding width: GenBio (4608) streams 12x LEMON (384)
     assert streamed_gb(cfg, "1", None, sizes, 4608, epochs) == pytest.approx(12 * streamed_gb(cfg, "1", None, sizes, 384, epochs))
-    # Stage 3: one stream per fold x fraction, every seed
-    s3 = streamed_gb(cfg, "3", None, sizes, dim, epochs)
-    nf, ns = len(cfg.stage3.fractions), len(cfg.stage3.seeds)
-    assert s3 == pytest.approx(ns * (epochs * (nf * 2 * 1000 + nf * 200) + nf * (2 * 200 + 120)) * dim * 2 / 1e9)
     assert streamed_gb(cfg, "1", None, [], dim, epochs) == 0.0
+
+
+def test_streamed_gb_stage3_one_run_per_fraction(tmp_path):
+    p = {k: str(tmp_path / k) for k in ("bench_root", "wsi_raw", "wsi_converted", "xenium_processed")}
+    cfg = load_config(overrides={"paths": p, "stage3": {"fractions": [0.1, 1.0], "seeds": [0, 1], "min_rows_per_epoch": 300,
+                                                       "subsample_val": True, "val_min_cells": 30}})
+    sizes = [(1000, 100, 50), (400, 100, 70)]
+    epochs, dim = 3, 8
+    gb = lambda rows: rows * dim * 2 / 1e9   # noqa: E731
+    # linear: 0.1 only (1.0 is the Stage-1 run); per seed, 2 streams filled to 300 rows (100 and 40 unique),
+    # val 10% floored at 30 per fold
+    assert streamed_gb(cfg, "3", "linear", sizes, dim, epochs) == pytest.approx(gb(2 * (3 * (2 * 300 + 60) + 2 * 60 + 120)))
+    # MLP, 4 trials: 0.1 for both seeds, 1.0 once with the whole train and val sets
+    f01 = (3 * (300 + 30) + 60 + 50) + (3 * (300 + 30) + 60 + 70)
+    f1 = (3 * (1000 + 100) + 200 + 50) + (3 * (400 + 100) + 200 + 70)
+    assert streamed_gb(cfg, "3", "mlp", sizes, dim, epochs) == pytest.approx(gb(4 * (2 * f01 + f1)))
 
 
 def test_genbio_within_estimate_is_hours_not_minutes(cfg):

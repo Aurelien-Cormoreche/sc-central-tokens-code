@@ -126,8 +126,9 @@ bench extract  --stage 2b          # multicell tiles, central readout (mc{T}, an
 bench classify --stage 2b
 
 # ── 4. Stage 3 (Gate-1 model) ──
-bench scaling --probe linear       # fractions 0.5/1/5/100 % x 3 seeds, within + cross_loco
-bench scaling --probe mlp          # 2-layer MLP, cross_loco
+bench scaling --dry-run            # 12 fractions 0.02 % .. 100 % x 3 seeds; one trainer run per fraction
+bench scaling --probe linear       # within + cross_loco (the 100 % point is the Stage-1 run, not re-run)
+bench scaling --probe mlp          # 2-layer MLP, cross_loco (100 % once, first seed)
 bench report
 ```
 
@@ -138,6 +139,18 @@ bench status [--stage 1 2 3] [-v]  # every job the config implies: done / runnin
 bench retry --plan <plan_id>       # resubmit only the bins with failed or missing jobs ($BENCH_ROOT/jobs/<plan_id>)
 bench calibrate --from-status      # refresh throughput from finished extraction jobs (better than the smoke benchmark)
 ```
+
+Error analysis against the neighbourhood (CPU, after `bench classify` with `classify.save_predictions`):
+
+```bash
+bench neighbourhood --stage 1 2a [--schemes within] [--workers 8]
+#   per test cell: the labelled cells in the crop the model saw (L-inf box of half the crop, from the manifest's ex/ey),
+#   their purity (share with the cell's own label) and majority label; per (fold, slide, class, purity bin):
+#   accuracy, and how often the prediction is the neighbourhood majority vs the same rate with majorities shuffled
+#   within (slide, class) = "pull". -> $BENCH_ROOT/analysis/neighbourhood/summary.{parquet,csv} + printed table
+```
+Listing a stage in `classify.save_predictions` re-runs that stage's finished classify jobs once (the inputs hash
+is unchanged; only the done check asks for the prediction files) and rewrites their fold JSONs from the new run.
 
 Every job command is idempotent. Re-running it, or resubmitting a plan, skips jobs whose outputs are valid for
 the current manifest and config. A worker re-checks each job before running it.
@@ -161,7 +174,9 @@ manifest/slides_inspect.{parquet,csv}  slides.parquet  cells/{slide}.parquet  cl
 darkspots/{slide}.npz|.png   nuclei/{slide}.{npz,json}            # nucleus polygons (extraction px) + QC
 embeddings/stage{1,2a,2b}/{model}/{native|fov056|...|fov448_in224|mc448}/{slide}/embeddings_dataset.h5
 results/{stage}/classify/{scheme}/{model}/{readout}/{variant}/[frac_{f}/seed_{s}/{probe}/]fold_{k}.json + _DONE.json
-results/3/subsets/{scheme}/{fold}/frac_{f}_seed_{s}.npz          # Stage-3 subsets as (slide, manifest row) pairs
+    .../predictions/fold_{k}.npz      # classify.save_predictions: per test cell slide, mrow, label, pred, prob
+analysis/neighbourhood/summary.{parquet,csv}  features/half{h}/{slide}.npz   # bench neighbourhood
+results/3/subsets/{scheme}/{fold}/frac_{f}_seed_{s}[_val{floor}].npz   # Stage-3 train / validation subsets as (slide, manifest row) pairs
 results/1/genexp/{set}/{model}/{readout}/native/fold_{k}/{result.json, _DONE.json, deepspot/}
 genexp/hvgs/{set}/fold_{k}/split_0.csv                             # train-donor HVGs, shared by all models
 jobs/{plan_id}/{plan.json, array.sbatch, logs/task_*.log}   status/{kind}/{job}.json   failed.jsonl
@@ -234,7 +249,23 @@ hardware and model revisions.
   - `readout: auto` uses that model's best readout under the Gate-1 rule (needs its Stage-1 within results).
 - **Stage 3.** Subsets are class-stratified draws from each fold's training pool,
   `n_c = max(1, round(f · N_c))`. They are saved once as (slide, manifest row) pairs, so every probe and model
-  sees identical cells. Val and test are fixed. The seed controls both the subset and the initialisation.
+  sees identical cells. The seed controls the subset, the validation subset and the initialisation.
+  - Fractions: 12, about 2–3 per decade from 0.02 % to 100 %. At 100 % the seed changes no data, so it runs once:
+    the MLP with the first seed; the linear probe not at all, since its 100 % point is the Stage-1 run (same folds,
+    grid and training).
+  - Updates: an epoch has at least `stage3.min_rows_per_epoch` rows (50 000). A smaller subset is repeated whole
+    and reshuffled each pass, so class proportions, z-score statistics and class weights are unchanged and every
+    size gets a similar number of optimizer steps per epoch. Validation and early stopping stay per epoch. Without
+    this, a 0.5 % within-JOHNSON subset (2 200 cells) had 3 steps per epoch.
+  - Validation: the same fraction of the fold's validation pool, at least 1 cell per slide × class (the selection
+    metrics are slide-level) and at least `stage3.val_min_cells` (500); the whole set at 100 %
+    (`stage3.subsample_val: false` keeps the whole set everywhere). Saved as `frac_{f}_seed_{s}_val{floor}.npz`.
+  - Cost: one trainer run per fraction (all seeds). The trainer pads every stream to the largest one, so mixing
+    sizes would mostly stream padding.
+  - Site (Stage 3): x = training cells per fold (median over folds, log); points = mean over seeds; bars = 95 % CI
+    over test donors (each donor averaged over seeds). With ≥ 5 fractions, a fit `a − b·N^−α` (dashed) and the
+    cells needed for 95 % of the full-data score, read off the observed curve (interpolated in log cells) and off
+    the fit. "best epoch = last" flags folds still improving when training stopped.
 
 ## Estimates (RTX 4090, bf16; priors until `bench smoke` writes calibration.json)
 
@@ -250,7 +281,7 @@ About 15.5 M cells to extract (14.1 M labelled plus unlabelled cells on the gene
 | 2a extract (3 new sizes on SPLIT + VANNAN) | ≈ 18 (UNI2) … 68 (GenBio) | 66–200 GB |
 | 2b multicell | ≈ 2–15 | 10–35 GB |
 | 2 classify | ≈ 3–6 | small |
-| 3 scaling | ≈ 25–35 | small |
+| 3 scaling (UNI2, worst case: every trial runs 30 epochs) | ≈ 8.5: within linear 2.3 · cross linear 1.1 · cross MLP 5 | small |
 | **Total** | **≈ 255–390** | peak ≈ 300–400 GB when deleting per model |
 
 ## Tests
@@ -264,7 +295,8 @@ Covered:
 - region reads vs direct reads, at native and resampled resolution;
 - the dark-spot and L∞ filter;
 - LPT packing (≤ 4/3 of optimal);
-- Stage-3 subsets: deterministic, order-independent, min 1 cell per class;
+- Stage-3 subsets: deterministic, order-independent, min 1 cell per class; filled epochs, validation subsets
+  (every slide × class, floor), 100 % run once; the scaling summary (seeds per donor, Stage-1 100 % point, fit);
 - atomic writes and `is_valid`;
 - fold definitions on the real registry (43 within, 5 cross, 9 + 14 gene-expression folds);
 - the gate rules;

@@ -2,7 +2,7 @@
 
 Data preparation (CPU):   fetch-weights, inspect, crops, overview, darkspots, manifest, nuclei (2a nucleus readout)
 Jobs (SLURM arrays):      extract, classify, genexp, scaling   (--local: run the bins here)
-Results:                  report, status, retry, calibrate
+Results:                  report, status, retry, calibrate, neighbourhood (errors vs the cells in the crop)
 Checks:                   smoke [--synthetic]
 Internal:                 run-bin (one array task)
 """
@@ -259,6 +259,12 @@ def cmd_report(cfg: BenchConfig, args) -> int:
     return 0
 
 
+def cmd_neighbourhood(cfg: BenchConfig, args) -> int:
+    from bench.report.neighbourhood import run_neighbourhood
+    return run_neighbourhood(cfg, args.stage, cfg.enabled_models(args.models), _slides(cfg, args), args.schemes,
+                             workers=args.workers, dry_run=args.dry_run)
+
+
 def cmd_status(cfg: BenchConfig, args) -> int:
     from bench.status import run_status
     run_status(cfg, cfg.enabled_models(args.models) if args.models else None, args.stage,
@@ -354,6 +360,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--out", help="output HTML (default {bench_root}/site/index.html)")
     p.add_argument("--no-status", action="store_true", help="skip the run-status page (faster)")
     p.set_defaults(fn=cmd_report)
+
+    p = sub.add_parser("neighbourhood", help="per-cell errors vs the labels of the cells in the crop "
+                       "(needs classify.save_predictions; CPU)")
+    _common(p)
+    p.add_argument("--stage", nargs="+", choices=["1", "2a"], default=["1"])
+    p.add_argument("--schemes", nargs="+", choices=["within", "cross_loco", "single_cohort"])
+    p.add_argument("--workers", type=int, default=8)
+    p.set_defaults(fn=cmd_neighbourhood)
 
     p = sub.add_parser("status", help="done / running / failed / missing per planned job")
     _common(p)
