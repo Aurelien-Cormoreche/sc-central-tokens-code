@@ -52,6 +52,9 @@ _bench_env_main() {
     mkdir -p "$BENCH_ROOT" || return 1
     export BENCH_CONFIG="${BENCH_CONFIG:-$_bench_repo/configs/bench.yaml}"
     export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
+    # GPU memory freed between batches is reused instead of sitting reserved in fixed-size blocks (a CellViT OOM had
+    # 6.8 GiB reserved but unusable)
+    export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
     if [ -n "${SLURM_JOB_ID:-}" ]; then
         export HF_MODULES_CACHE="${TMPDIR:-/tmp}/bench_hf_modules_$SLURM_JOB_ID"   # per job: no concurrent writers
     else

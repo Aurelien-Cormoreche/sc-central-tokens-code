@@ -142,6 +142,9 @@ Housekeeping:
 ```bash
 bench status [--stage 1 2 3] [-v]  # every job the config implies: done / running / failed / missing
 bench retry --plan <plan_id>       # resubmit only the bins with failed or missing jobs ($BENCH_ROOT/jobs/<plan_id>)
+                                   #   with the config saved in the plan: after a config change (e.g. a smaller
+                                   #   batch_size after an OOM) rerun the original command instead (new plan,
+                                   #   finished jobs skipped)
 bench calibrate --from-status      # refresh throughput from finished extraction jobs (better than the smoke benchmark)
 ```
 

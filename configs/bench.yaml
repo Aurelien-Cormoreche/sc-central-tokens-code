@@ -71,7 +71,10 @@ models:
   tipsv2:    {input_px: 448, patch: 14, batch_size: 128,  cells_per_s: 150, arch: l14}
   # CellViT-SAM-H (PanNuke nuclei segmentation; SAM ViT-H/16 encoder). 256 px = its training tiles at 0.25 um/px.
   # Not on Hugging Face: the checkpoint file in $CELLVIT_CACHE (bench fetch-weights says where to get it).
-  cellvit:   {input_px: 256, patch: 16, batch_size: 512,  cells_per_s: 250,
+  # batch_size 128, not 512: SAM's attention materialises the full score matrix (no fused kernel), and its 14x14
+  # windows pad the 16x16 grid to 28x28 (4 windows of 196 tokens), so 512 crops need a 4.7 GiB fp32 softmax on top of
+  # ~14 GiB and run out of memory on a 24 GB RTX 4090. 128 crops are still ~100k tokens per forward.
+  cellvit:   {input_px: 256, patch: 16, batch_size: 128,  cells_per_s: 250,
               weights: "${env:CELLVIT_CACHE,}/CellViT-SAM-H-x40-AMP.pth"}
 
 readouts: [cls, central]   # cls = model-card standard embedding; central = mean of the 2x2 tokens at the centroid
