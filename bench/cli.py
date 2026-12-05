@@ -2,7 +2,8 @@
 
 Data preparation (CPU):   fetch-weights, inspect, crops, overview, darkspots, manifest, nuclei (2a nucleus readout)
 Jobs (SLURM arrays):      extract, classify, genexp, scaling   (--local: run the bins here)
-Results:                  report, status, retry, calibrate, neighbourhood (errors vs the cells in the crop)
+Results:                  report, status, retry, calibrate, neighbourhood (errors vs the cells in the crop),
+                          umap (stage-1 embeddings by cohort, cell type, tissue)
 Checks:                   smoke [--synthetic]
 Internal:                 run-bin (one array task)
 """
@@ -280,6 +281,19 @@ def cmd_neighbourhood(cfg: BenchConfig, args) -> int:
                              workers=args.workers, dry_run=args.dry_run)
 
 
+def cmd_umap(cfg: BenchConfig, args) -> int:
+    import re
+    from pathlib import Path
+    from bench.report.umap import out_dir, run_umap
+    out = Path(args.out) if args.out else out_dir(cfg)
+    if args.datasets and not args.out:      # a subset gets its own folder: the all-slides UMAPs stay as they are
+        out = out / ("subset_" + re.sub(r"[^A-Za-z0-9_.-]+", "-", "_".join(args.datasets)))
+    return run_umap(cfg, cfg.enabled_models(args.models), _slides(cfg, args), args.readouts or list(cfg.readouts),
+                    per_slide=args.per_slide, seed=args.seed, pcs=args.pcs, neighbors=args.neighbors,
+                    min_dist=args.min_dist, workers=args.workers, force=args.force, out=out, formats=args.formats,
+                    dpi=args.dpi, dry_run=args.dry_run)
+
+
 def cmd_status(cfg: BenchConfig, args) -> int:
     from bench.status import run_status
     run_status(cfg, cfg.enabled_models(args.models) if args.models else None, args.stage,
@@ -383,6 +397,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--schemes", nargs="+", choices=["within", "cross_loco", "single_cohort"])
     p.add_argument("--workers", type=int, default=8)
     p.set_defaults(fn=cmd_neighbourhood)
+
+    p = sub.add_parser("umap", help="UMAPs of the stage-1 embeddings by cohort, cell type and tissue (CPU; "
+                       "-> {bench_root}/analysis/umap/figures)")
+    _common(p)
+    p.add_argument("--readouts", nargs="+", choices=["cls", "central"], help="default: config readouts")
+    p.add_argument("--per-slide", type=int, default=1000, help="labelled cells sampled per slide (same for every model)")
+    p.add_argument("--seed", type=int, default=0, help="cell sample, PCA and UMAP seed")
+    p.add_argument("--pcs", type=int, default=50, help="PCA components fed to UMAP")
+    p.add_argument("--neighbors", type=int, default=15, help="UMAP n_neighbors")
+    p.add_argument("--min-dist", type=float, default=0.3, help="UMAP min_dist")
+    p.add_argument("--workers", type=int, default=4, help="UMAPs computed side by side (one CPU each, ~2-5 GB RAM each)")
+    p.add_argument("--force", action="store_true", help="recompute UMAPs that are saved and up to date")
+    p.add_argument("--out", help="output folder (default {bench_root}/analysis/umap)")
+    p.add_argument("--formats", nargs="+", default=["png"], choices=["png", "pdf", "svg"])
+    p.add_argument("--dpi", type=int, default=200)
+    p.set_defaults(fn=cmd_umap)
 
     p = sub.add_parser("status", help="done / running / failed / missing per planned job")
     _common(p)

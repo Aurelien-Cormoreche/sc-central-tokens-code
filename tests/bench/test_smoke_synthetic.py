@@ -15,7 +15,7 @@ LOGIN_NODE_COMMANDS = [
     ["fetch-weights", "--offline", "--dry-run"],
     ["extract", "--stage", "1", "--dry-run"], ["classify", "--stage", "1", "--dry-run"], ["genexp", "--dry-run"],
     ["status"], ["status", "--deletable"], ["report"], ["calibrate", "--from-status", "--dry-run"],
-    ["neighbourhood", "--dry-run"],
+    ["neighbourhood", "--dry-run"], ["umap", "--dry-run"],
 ]
 GATED_COMMANDS = [
     ["extract", "--stage", "2a", "--dry-run"], ["extract", "--stage", "2b", "--dry-run"],

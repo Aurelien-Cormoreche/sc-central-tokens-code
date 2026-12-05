@@ -157,6 +157,21 @@ bench neighbourhood --stage 1 2a [--schemes within] [--workers 8]
 Listing a stage in `classify.save_predictions` re-runs that stage's finished classify jobs once (the inputs hash
 is unchanged; only the done check asks for the prediction files) and rewrites their fold JSONs from the new run.
 
+UMAPs of the Stage-1 embeddings by cohort, cell type and tissue (CPU, any time after `bench extract --stage 1`;
+run it before deleting a model's embeddings -- saved UMAPs are kept and reused afterwards):
+
+```bash
+bench umap --dry-run                                  # per (model, readout): to compute / saved / SKIP (files missing)
+sbatch scripts/cluster/umap.sbatch                    # all models with complete Stage-1 files, cls and central
+sbatch scripts/cluster/umap.sbatch --models uni2 tipsv2 --readouts cls --formats png pdf
+#   the same <= 1000 labelled cells per slide for every model (--per-slide, --seed); per (model, readout):
+#   z-score -> PCA 50 -> UMAP (n_neighbors 15, min_dist 0.3, seeded: reruns give the same picture).
+#   Tissue = xenium_metadata.csv tissue_of_origin. Small multiples: each panel shows one category's cells
+#   in blue over all sampled cells in grey.
+#   -> $BENCH_ROOT/analysis/umap/figures/by_{cohort,cell_type,tissue}__{cls,central}.png   (rows = models)
+#      $BENCH_ROOT/analysis/umap/figures/models/{model}__{readout}.png                    (one model, all three)
+```
+
 Every job command is idempotent. Re-running it, or resubmitting a plan, skips jobs whose outputs are valid for
 the current manifest and config. A worker re-checks each job before running it.
 
@@ -181,6 +196,7 @@ embeddings/stage{1,2a,2b}/{model}/{native|fov056|...|fov448_in224|mc448}/{slide}
 results/{stage}/classify/{scheme}/{model}/{readout}/{variant}/[frac_{f}/seed_{s}/{probe}/]fold_{k}.json + _DONE.json
     .../predictions/fold_{k}.npz      # classify.save_predictions: per test cell slide, mrow, label, pred, prob
 analysis/neighbourhood/summary.{parquet,csv}  features/half{h}/{slide}.npz   # bench neighbourhood
+analysis/umap/cells.parquet  coords/{model}__{readout}.npz  figures/          # bench umap
 results/3/subsets/{scheme}/{fold}/frac_{f}_seed_{s}[_val{floor}].npz   # Stage-3 train / validation subsets as (slide, manifest row) pairs
 results/1/genexp/{set}/{model}/{readout}/native/fold_{k}/{result.json, _DONE.json, deepspot/}
 genexp/hvgs/{set}/fold_{k}/split_0.csv                             # train-donor HVGs, shared by all models

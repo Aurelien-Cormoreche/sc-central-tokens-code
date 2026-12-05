@@ -7,6 +7,7 @@ huggingface_hub==0.34.4
 transformers==4.57.1        # GenBio-PathFM remote code
 einops==0.8.1               # GenBio-PathFM remote code, CONCH v1.5
 scikit-misc                 # seurat_v3 HVGs (deepspot_training.compute_hvgs); the env's version if present
+umap-learn                  # bench umap; scanpy already brings it into the cellViT env
 pytest==9.2.0
 # installed with --no-deps (bench loads only its CONCH v1.5 model file):
 # trident: git+https://github.com/mahmoodlab/TRIDENT.git@e38c9b65abb0862599dc88ad519562840538d22d
