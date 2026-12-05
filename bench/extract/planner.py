@@ -26,9 +26,19 @@ from bench.models.catalog import round_to_patch
 from bench.registry import Slide, stage2_slides
 from bench.utils import read_json
 
-# (standard embedding dim, token dim) per model -- for disk estimates only
+# (standard embedding dim, token dim) per model -- for disk / memory / time estimates only
 DIMS = {"uni2": (1536, 1536), "conch15": (768, 1024), "virchow2": (2560, 1280), "hoptimus1": (1536, 1536),
-        "lemon": (384, 384), "genbio": (4608, 4608), "tiny": (32, 32)}
+        "lemon": (384, 384), "genbio": (4608, 4608), "tipsv2": (1024, 1024), "cellvit": (256, 1280),
+        "tiny": (32, 32)}
+TIPSV2_WIDTH = {"b14": 768, "l14": 1024, "so400m14": 1152, "g14": 1536}
+
+
+def dims(cfg: BenchConfig, model: str) -> Tuple[int, int]:
+    """DIMS, with TIPSv2's width from its size (models.tipsv2.arch)."""
+    if model == "tipsv2" and model in cfg.models:
+        w = TIPSV2_WIDTH.get(cfg.models[model].arch or "l14", 1024)
+        return w, w
+    return DIMS.get(model, (1024, 1024))
 
 
 def calibration(cfg: BenchConfig) -> dict:
@@ -154,7 +164,7 @@ def plan_jobs(cfg: BenchConfig, stage: str, models: List[str], slides: List[Slid
                     est = units / cps + cfg.extract.slide_overhead_s
                 else:
                     est = rows / cps + cfg.extract.slide_overhead_s
-                d_std, d_tok = DIMS.get(model, (1024, 1024))
+                d_std, d_tok = dims(cfg, model)
                 width = d_tok if stage == "2b" else d_std + d_tok * (len(readouts) - 1)
                 jobs.append({
                     "kind": "extract", "key": f"extract/{stage}/{model}/{variant}/{s.slide}",

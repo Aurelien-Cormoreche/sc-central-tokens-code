@@ -6,7 +6,7 @@ import pytest
 
 from bench import cli
 from bench.config import ModelCfg
-from bench.models.catalog import REPOS, cached_snapshot, hf_download_command, missing_weight_files, weight_spec
+from bench.models.catalog import cached_snapshot, hf_download_command, missing_weight_files, repo_id, weight_spec
 
 SHA = "a" * 40
 
@@ -90,7 +90,9 @@ def test_download_script_matches_weight_spec():
     from bench import REPO
     text = (REPO / "scripts" / "cluster" / "download_weights.sh").read_text()
     lines = [" ".join(ln.split("--cache-dir")[0].split()) for ln in text.splitlines() if ln.startswith("hf download")]
-    cfg = {"lemon": ModelCfg(input_px=40, patch=8, arch="vits8")}
-    expected = [hf_download_command(REPOS[m], None, weight_spec(m, cfg.get(m, ModelCfg(input_px=224, patch=14)))[0])
-                for m in ("uni2", "virchow2", "hoptimus1", "conch15", "lemon", "genbio")]
-    assert lines == expected
+    from bench.config import load_config
+    models = load_config(overrides={"paths": {k: "/x" for k in ("bench_root", "wsi_raw", "wsi_converted",
+                                                                 "xenium_processed")}}).models
+    hf = [m for m in models if m not in ("cellvit",)]                  # cellvit: a local file, not on HF
+    expected = [hf_download_command(repo_id(m, models[m]), None, weight_spec(m, models[m])[0]) for m in hf]
+    assert sorted(lines) == sorted(expected)                                # every HF model, once

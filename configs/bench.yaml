@@ -65,6 +65,14 @@ models:
   hoptimus1: {input_px: 224, patch: 14, batch_size: 384,  cells_per_s: 190}
   lemon:     {input_px: 40,  patch: 8,  batch_size: 4096, cells_per_s: 2200, arch: vits8}
   genbio:    {input_px: 224, patch: 16, batch_size: 128,  cells_per_s: 80}
+  # Google DeepMind TIPSv2 (CVPR'26): natural-image vision-language encoder, the general-domain counterpart of
+  # CONCH v1.5 (both ViT-L vision-language models at 448 px). arch: b14 | l14 | so400m14 | g14 (g14 = ViT-g/14 like
+  # H-optimus-1, ~3.5x the extraction time of l14); after a change: bench fetch-weights, and fix cells_per_s.
+  tipsv2:    {input_px: 448, patch: 14, batch_size: 128,  cells_per_s: 150, arch: l14}
+  # CellViT-SAM-H (PanNuke nuclei segmentation; SAM ViT-H/16 encoder). 256 px = its training tiles at 0.25 um/px.
+  # Not on Hugging Face: the checkpoint file in $CELLVIT_CACHE (bench fetch-weights says where to get it).
+  cellvit:   {input_px: 256, patch: 16, batch_size: 512,  cells_per_s: 250,
+              weights: "${env:CELLVIT_CACHE,}/CellViT-SAM-H-x40-AMP.pth"}
 
 readouts: [cls, central]   # cls = model-card standard embedding; central = mean of the 2x2 tokens at the centroid
 

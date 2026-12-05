@@ -27,6 +27,7 @@ from bench.data.regions import crop_origins, emission_order, plan_regions, read_
 from bench.data.remap import remap_for
 from bench.extract import planner
 from bench.extract.store import H5Writer
+from bench.models.catalog import pin_revision
 from bench.models.encoders import Encoder, build_encoder
 from bench.models.readouts import nearest_2x2_flat
 from bench.provenance import git_state, package_versions
@@ -398,10 +399,8 @@ def run_extract_bin(cfg: BenchConfig, jobs: List[dict], device: str) -> int:
     failed = 0
     for (model, n_px), gj in groups.items():
         LOG.info("loading %s at %d px on %s", model, n_px, device)
-        mcfg = cfg.models[model]
-        if mcfg.revision is None and revs.get(model, {}).get("sha"):
-            # pin to the snapshot `bench fetch-weights` downloaded (works offline on compute nodes)
-            mcfg = mcfg.model_copy(update={"revision": revs[model]["sha"]})
+        # pin to the snapshot `bench fetch-weights` downloaded (works offline on compute nodes)
+        mcfg = pin_revision(model, cfg.models[model], revs)
         enc = build_encoder(model, mcfg, n_px, device, cfg.extract.precision)
         for j in gj:
             if job_done(cfg, j):

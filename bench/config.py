@@ -147,7 +147,8 @@ class ModelCfg(_Strict):
     batch_size: int = 256
     cells_per_s: float = 300.0         # RTX 4090 bf16 throughput prior at input_px (calibration.json wins)
     revision: Optional[str] = None     # HF revision to pin (commit sha); null = whatever fetch-weights got
-    arch: Optional[str] = None         # model-specific (LEMON: vits8 | vitb8)
+    arch: Optional[str] = None         # model-specific (LEMON: vits8 | vitb8; TIPSv2: b14 | l14 | so400m14 | g14)
+    weights: Optional[str] = None      # local checkpoint file, for models not on Hugging Face (CellViT)
     enabled: bool = True
 
 

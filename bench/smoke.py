@@ -45,12 +45,11 @@ def _bench_sizes(cfg: BenchConfig, model: str) -> List[int]:
 def gpu_throughput(cfg: BenchConfig, model: str, n_px: int, device: str, seconds: float = 8.0) -> float:
     """Cells/s of the forward pass + readouts on random crops (no I/O)."""
     import torch
+    from bench.models.catalog import pin_revision
     from bench.models.encoders import build_encoder
     from bench.provenance import model_revisions
     mcfg = cfg.models[model]
-    rev = model_revisions(cfg.paths.optional("bench_root")).get(model, {}).get("sha")
-    if mcfg.revision is None and rev:
-        mcfg = mcfg.model_copy(update={"revision": rev})
+    mcfg = pin_revision(model, mcfg, model_revisions(cfg.paths.optional("bench_root")))
     enc = build_encoder(model, mcfg, n_px, device, cfg.extract.precision)
     bs = max(1, int(mcfg.batch_size * min(64.0, (mcfg.input_px / n_px) ** 2)))
     x = torch.randint(0, 256, (bs, n_px, n_px, 3), dtype=torch.uint8, device=enc.device)
@@ -74,7 +73,7 @@ def _timing_from_folds(cfg: BenchConfig, done_path: Path, done: dict) -> dict:
     """Training throughput of a Stage-1/2 linear classify job finished before _DONE.json recorded its
     timing: its fold sizes and epochs from the fold records, its time from _DONE.json (which also covers
     z-scoring and writing, and the best trial's epochs undercount the epochs run: a conservative rate)."""
-    from bench.extract.planner import DIMS
+    from bench.extract.planner import DIMS, dims
     from bench.probe.run import streamed_gb
     try:
         if done_path.relative_to(cfg.root / "results").parts[0] not in ("1", "2a", "2b"):
@@ -85,7 +84,7 @@ def _timing_from_folds(cfg: BenchConfig, done_path: Path, done: dict) -> dict:
     recs = [r for r in recs if r.get("n") and r.get("epochs_trained")]
     if not recs or not done.get("seconds") or recs[0].get("model") not in DIMS:
         return {}
-    d_std, d_tok = DIMS[recs[0]["model"]]
+    d_std, d_tok = dims(cfg, recs[0]["model"])
     dim = d_std if recs[0].get("readout") == "cls" else d_tok
     sizes = [(r["n"]["train"], r["n"]["val"], r["n"]["test"]) for r in recs]
     epochs = max(int(r["epochs_trained"]) for r in recs)
@@ -170,14 +169,13 @@ def _sample_crops(cfg: BenchConfig, slide: str, n_px: int, k: int = 16):
 
 def parity(cfg: BenchConfig, models: List[str], slide: str, device: str) -> List[dict]:
     import torch
+    from bench.models.catalog import pin_revision
     from bench.models.encoders import build_encoder
     from bench.provenance import model_revisions
     revs = model_revisions(cfg.paths.optional("bench_root"))
     rows = []
     for m in models:
-        mcfg = cfg.models[m]
-        if mcfg.revision is None and revs.get(m, {}).get("sha"):
-            mcfg = mcfg.model_copy(update={"revision": revs[m]["sha"]})
+        mcfg = pin_revision(m, cfg.models[m], revs)
         try:
             enc = build_encoder(m, mcfg, None, device, cfg.extract.precision)
             crops = torch.from_numpy(_sample_crops(cfg, slide, enc.input_px)).to(enc.device)

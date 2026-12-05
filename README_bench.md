@@ -1,8 +1,10 @@
 # `bench` — single-cell benchmark of pathology foundation models
 
 One config (`configs/bench.yaml`), one CLI (`bench`), one storage layout, one static site.
-Stage 1 compares UNI2-h, CONCH v1.5, Virchow2, H-optimus-1, LEMON and GenBio-PathFM (two readouts each) on
-cell-type classification and gene-expression prediction. Stage 2 varies input size and tests a multicell
+Stage 1 compares UNI2-h, CONCH v1.5, Virchow2, H-optimus-1, LEMON and GenBio-PathFM, plus two references from
+outside pathology foundation models: TIPSv2 (Google DeepMind's natural-image vision-language encoder) and
+CellViT-SAM-H (a nucleus-segmentation encoder). Each has two readouts, on cell-type classification and
+gene-expression prediction. Stage 2 varies input size and tests a multicell
 readout for the Gate-1 model. Stage 3 scales the training data and probe capacity.
 
 Every command takes `--dry-run` (print jobs, estimates, done flags; run nothing), `--smoke` (smoke slides
@@ -23,6 +25,8 @@ ALIGNMENT_MATRIX_ROOT=/path/to/alignments              # {slide}_he_imagealignme
                                                        #   has none (converted copies, MCCORD) + cross-check of all others
 XENIUM_OUTPUT_ROOT=/path/to/xenium_raw                 # {slide}_out/nucleus_boundaries.parquet: only for the 2a
                                                        #   nucleus readout (`bench nuclei`; layout: nuclei.sources)
+CELLVIT_CACHE=/path/to/cellvit_checkpoints             # CellViT-SAM-H-x40-AMP.pth (not on Hugging Face; the same
+                                                       #   folder the repo's older CellViT extractor reads)
 # optional: BENCH_WSI_MANIFEST=/path/to/wsi_manifest.csv  (dataset, converted, wsi_filename[, status])
 ```
 
@@ -32,7 +36,8 @@ First run, with a cluster that has no internet (but a PyPI mirror) and sees a cl
 ```bash
 # on the client WITH internet, writing into the folder the cluster reads:
 hf auth login                                          # once; accept the gated models' terms first
-bash scripts/cluster/download_weights.sh $HF_HOME      # `hf download` of the 6 checkpoints into $HF_HOME/hub
+bash scripts/cluster/download_weights.sh $HF_HOME      # `hf download` of the HF checkpoints into $HF_HOME/hub
+                                                       #   (CellViT: a Google Drive file, see the script's header)
 pip wheel --no-deps -w DIR "git+https://github.com/mahmoodlab/TRIDENT.git@<commit in requirements-bench.txt>"
 
 # on the cluster:
@@ -88,7 +93,7 @@ srun --gres=gpu:rtx4090:1 --cpus-per-task=16 --mem=64G --time=02:00:00 bench smo
 #   * centring overlays: $BENCH_ROOT/smoke/centring/{model}__{slide}.png (red cross = centroid, blue = central tokens)
 #   * calibration: GPU throughput per model/input size -> $BENCH_ROOT/calibration.json (used by every --dry-run)
 
-# ── 2. Stage 1, one model at a time (repeat for uni2 conch15 virchow2 hoptimus1 lemon genbio) ──
+# ── 2. Stage 1, one model at a time (repeat for uni2 conch15 virchow2 hoptimus1 lemon genbio tipsv2 cellvit) ──
 bench extract  --stage 1 --models uni2 --dry-run   # per-slide jobs, GPU-h, GB, bins
 bench extract  --stage 1 --models uni2             # SLURM array; prints the plan id
 bench classify --stage 1 --models uni2             # within / cross_loco / single_cohort x cls / central
@@ -212,6 +217,10 @@ hardware and model revisions.
     - H-optimus-1: CLS
     - LEMON: CLS
     - GenBio: 3 × CLS
+    - TIPSv2: CLS (pixels in [0, 1], no mean/std, as on the model card; 1 register token, not used)
+    - CellViT: no CLS token; the mean of SAM's 256-channel neck output over the grid (the token CellViT's
+      tissue classifier reads). Its `central` is the 1280-d last-block tokens: CellViT++ embeds a cell as the
+      mean of those tokens under its bounding box.
   - `central` is the mean of the 2×2 patch tokens that meet at the centroid, or the single central token
     for odd grids.
 - **Cell filter.** One manifest is shared by every model, readout and stage. It drops:
@@ -275,14 +284,14 @@ About 15.5 M cells to extract (14.1 M labelled plus unlabelled cells on the gene
 | Stage | GPU-hours | Disk |
 |---|---|---|
 | 0 inspect / darkspots / manifest | 0 (≈ 20–40 CPU-h, I/O bound) | < 5 GB |
-| 1 extract | ≈ 127 + ≈ 10 slide overhead: UNI2 14 · Virchow2 13 · H-opt 23 · CONCH 22 · LEMON 2 · GenBio 54 | ≈ 675 GB if all kept: UNI2 95 · Virchow2 119 · H-opt 95 · CONCH 56 · LEMON 24 · GenBio 286 |
-| 1 classify (6 models × 2 readouts × 3 schemes) | ≈ 10–30 (mostly loading) | < 5 GB |
-| 1 gene expression (23 folds per model) | ≈ 55 (0.4 h per fold prior) | < 5 GB |
+| 1 extract | ≈ 173 + ≈ 13 slide overhead: UNI2 14 · Virchow2 13 · H-opt 23 · CONCH 22 · LEMON 2 · GenBio 54 · TIPSv2-L 29 (g/14 ≈ 100) · CellViT 17 | ≈ 790 GB if all kept: UNI2 95 · Virchow2 119 · H-opt 95 · CONCH 56 · LEMON 24 · GenBio 286 · TIPSv2-L 64 · CellViT 48 |
+| 1 classify (8 models × 2 readouts × 3 schemes) | ≈ 13–40 (mostly loading) | < 5 GB |
+| 1 gene expression (23 folds per model) | ≈ 74 (0.4 h per fold prior) | < 5 GB |
 | 2a extract (3 new sizes on SPLIT + VANNAN) | ≈ 18 (UNI2) … 68 (GenBio) | 66–200 GB |
 | 2b multicell | ≈ 2–15 | 10–35 GB |
 | 2 classify | ≈ 3–6 | small |
 | 3 scaling (UNI2, worst case: every trial runs 30 epochs) | ≈ 8.5: within linear 2.3 · cross linear 1.1 · cross MLP 5 | small |
-| **Total** | **≈ 255–390** | peak ≈ 300–400 GB when deleting per model |
+| **Total** | **≈ 325–460** | peak ≈ 300–400 GB when deleting per model |
 
 ## Tests
 

@@ -80,8 +80,10 @@ def cmd_fetch_weights(cfg: BenchConfig, args) -> int:
     --dry-run: print the `hf download` commands only."""
     import os
     from datetime import datetime
-    from bench.models.catalog import (REPOS, cached_snapshot, hf_cache_dir, hf_download_command,
-                                      missing_weight_files, weight_spec)
+    from pathlib import Path
+    from bench.models.catalog import (LOCAL, REPOS, cached_snapshot, file_sha256, hf_cache_dir,
+                                      hf_download_command, local_weights_problem, missing_weight_files, repo_id,
+                                      weight_spec)
     from bench.provenance import model_revisions
     from bench.utils import write_json
     offline = args.offline or os.environ.get("HF_HUB_OFFLINE", "").lower() in ("1", "true", "yes", "on")
@@ -89,10 +91,23 @@ def cmd_fetch_weights(cfg: BenchConfig, args) -> int:
     revs = dict(model_revisions(root))
     rows, todo = [], []
     for m in cfg.enabled_models(args.models):
+        mcfg = cfg.models[m]
+        if m in LOCAL:                       # not on Hugging Face: a checkpoint file you download yourself
+            problem = local_weights_problem(m, mcfg)
+            if args.dry_run:
+                rows.append({"model": m, "command": f"(not on Hugging Face) {LOCAL[m]}"})
+            elif problem:
+                rows.append({"model": m, "repo": "local file", "state": "MISSING: " + problem})
+                todo.append(f"{m}: {LOCAL[m]}")
+            else:
+                f = str(Path(mcfg.weights).resolve())
+                sha = file_sha256(f)
+                revs[m] = {"repo": "local", "file": f, "sha": sha, "time": datetime.now().isoformat(timespec="seconds")}
+                rows.append({"model": m, "repo": Path(f).name, "state": "ok", "sha": sha})
+            continue
         if m not in REPOS:
             continue
-        mcfg = cfg.models[m]
-        repo, rev = REPOS[m], mcfg.revision
+        repo, rev = repo_id(m, mcfg), mcfg.revision
         files, _ = weight_spec(m, mcfg)
         cmd = hf_download_command(repo, rev, files)
         if args.dry_run:

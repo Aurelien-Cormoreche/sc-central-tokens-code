@@ -1,5 +1,5 @@
 #!/bin/bash
-# Download the six checkpoints into an HF cache, on a machine WITH internet. Needs only the `hf` CLI
+# Download the Hugging Face checkpoints into an HF cache, on a machine WITH internet. Needs only the `hf` CLI
 # (huggingface_hub >= 0.34); the bench code and env are not needed there. Typical: on the customapps client,
 # straight into the cache the cluster reads (read-only is fine, bench never writes to it):
 #
@@ -12,7 +12,11 @@
 # Gated: log in first (`hf auth login`) and accept the terms on each model page:
 #   https://huggingface.co/MahmoodLab/UNI2-h       https://huggingface.co/MahmoodLab/conchv1_5
 #   https://huggingface.co/paige-ai/Virchow2       https://huggingface.co/bioptimus/H-optimus-1 (manual approval)
-# LEMON and GenBio-PathFM are open. Files already in the cache are skipped, so rerunning is cheap.
+# LEMON, GenBio-PathFM and TIPSv2 are open. Files already in the cache are skipped, so rerunning is cheap.
+# TIPSv2: the l14 size (models.tipsv2.arch); for another size replace tipsv2-l14 below (b14 | so400m14 | g14).
+# CellViT-SAM-H is not on Hugging Face: CellViT-SAM-H-x40-AMP.pth from the CellViT++ Google Drive folder
+#   https://drive.google.com/drive/folders/1ujtMcxAr5kYYuvnbglfYZZnRH3ZOli79   (e.g. pip install gdown; gdown --folder URL)
+# goes into $CELLVIT_CACHE (the repo's .env; the old CellViT extractor reads the same folder).
 # The file lists match bench/models/encoders.py::weight_spec (tests/bench/test_weights.py checks it).
 set -eo pipefail
 if [ -z "${1:-}" ]; then
@@ -29,6 +33,7 @@ hf download bioptimus/H-optimus-1                                  --cache-dir "
 hf download MahmoodLab/conchv1_5 pytorch_model_vision.bin          --cache-dir "$CACHE"
 hf download aliceblondel/LEMON mean_std.json lemon_vits8.pth.tar   --cache-dir "$CACHE"
 hf download genbio-ai/genbio-pathfm                                --cache-dir "$CACHE"
+hf download google/tipsv2-l14                                      --cache-dir "$CACHE"
 
 du -sh "$CACHE"/models--* 2>/dev/null || true
 echo "done: $CACHE"

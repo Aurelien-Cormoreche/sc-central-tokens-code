@@ -128,7 +128,7 @@ def _make_job(cfg: BenchConfig, stage: str, scheme: str, model: str, readout: st
     used = sorted({s for f in folds for s in f.train + f.val + f.test})
     counts = _cells(cfg, used)
     n = sum(counts.values())
-    d_std, d_tok = planner.DIMS.get(model, (1024, 1024))
+    d_std, d_tok = planner.dims(cfg, model)
     dim = d_std if readout == "cls" else d_tok
     sizes = fold_sizes(folds, counts)
     load_bps, stream_bps = _rates(cfg)
